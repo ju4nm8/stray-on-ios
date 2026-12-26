@@ -57,8 +57,12 @@ Injecting `-metalsm5` into the initial command line forces the RHI feature level
 
 | Component | Status | Details |
 |---|---|---|
-| **Storage Mode Translation** | Implemented | Managed -> Shared translation operational. |
-| **GPU Family Spoofing** | Implemented | Mac2 affirmed; hardware queries forwarded. |
-| **RHI Creation** | In Progress | Active debugging to ensure `GDynamicRHI` instantiates cleanly. |
-| **Global Shader Cache** | Staged | Byte-identical loose cache placed in `Mac/Contents/UE4/Engine/`. |
-| **Viewport Presentation** | Not Started | `CAMetalLayer` binding pending successful RHI initialization. |
+| **Storage Mode Translation** | Implemented | Managed -> Shared translation is operational. |
+| **GPU Capability Queries** | Implemented | Mac-compatible feature and family reports restore the expected Metal texture-buffer allocations. |
+| **RHI Creation** | Working | UE4 Metal SM5 initializes and renders gameplay. |
+| **Fur, Foliage, Water & Shadows** | Working | Restored after correcting device capability reporting; fur shell count is tuned for device performance. |
+| **Viewport Presentation** | Working | CoreGraphics display dimensions are synchronized with the 1434×660 fullscreen drawable. |
+| **Temporal AA** | Tuned | The test 69–70 history format avoids the black blocks observed earlier. |
+| **Performance** | In Progress | Dense courtyard runs measured roughly 16–27 FPS; lighter views reached around 50–60 FPS. |
+
+For overall gameplay status and remaining rough edges, see [Playable Build Status](PLAYABLE_BUILD_STATUS.md).

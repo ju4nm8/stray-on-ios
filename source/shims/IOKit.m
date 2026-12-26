@@ -23,7 +23,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 // IOKit on iOS: Mac system-power notifications and synthetic GPU IORegistry entry for UE4.
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -31,6 +30,7 @@
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
+#include <stdatomic.h>
 
 // ============================================================================
 // MARK: Forward Declarations
@@ -101,8 +101,8 @@ enum {
     kShimIOEntryAccel = 0x53484943u,
 };
 
-static int gShimSGXIterYielded = 0;
-static int gShimAccelIterYielded = 0;
+static _Atomic int gShimSGXIterYielded = 0;
+static _Atomic int gShimAccelIterYielded = 0;
 
 static void *RealIOKit(const char *name) {
     static void *h;

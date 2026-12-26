@@ -1,3 +1,28 @@
+/*
+ * Part of the Stray on iOS Compatibility Research Project.
+ * Based on / extending macos-on-ios-public (https://github.com/zorrobyte/macos-on-ios-public).
+ *
+ * Copyright (c) 2026 Ross Fisher
+ * Copyright (c) 2026 Stray on iOS Research Contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 // libSystem on iOS: path redirects, case-insensitive paths, crash-site logging.
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -37,14 +62,18 @@ static NSDictionary<NSString *, NSString *> *Redirects(void) {
 
 static const char *FixCase(const char *path, char *buf, size_t size);
 
+static _Thread_local int gShimInRedirect = 0;
+
 // Returns path itself, or a rewritten copy in buf (redirects, then case-insensitive matching).
 static const char *RedirectOnly(const char *path, char *buf, size_t size);
 static const char *Redirect(const char *path, char *buf, size_t size) {
-    if (!path) return path;
+    if (!path || gShimInRedirect > 0) return path;
+    gShimInRedirect++;
     char tmp[PATH_MAX];
     const char *p = RedirectOnly(path, tmp, sizeof tmp);
     const char *f = FixCase(p, buf, size);
-    if (f == p && p == tmp) { strlcpy(buf, tmp, size); return buf; }
+    if (f == p && p == tmp) { strlcpy(buf, tmp, size); f = buf; }
+    gShimInRedirect--;
     return f;
 }
 // Info.plist SHIMAppParentRedirect = "Documents/<game>": games that keep data next to their .app
@@ -113,6 +142,14 @@ static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
 }
 
 static const char *RedirectOnly(const char *path, char *buf, size_t size) {
+    if (path && strstr(path, "libAPEXFramework.dylib")) {
+        const char *hit = strstr(path, "libAPEXFramework.dylib");
+        size_t pre = (size_t)(hit - path);
+        if (pre + strlen("libApexFramework.dylib") + strlen(hit + strlen("libAPEXFramework.dylib")) + 1 < size) {
+            snprintf(buf, size, "%.*slibApexFramework.dylib%s", (int)pre, path, hit + strlen("libAPEXFramework.dylib"));
+            return buf;
+        }
+    }
     const char *a = AppParentRedirect(path, buf, size);
     if (a != path) return a;
     if (!path || !Redirects().count) return path;
@@ -177,10 +214,99 @@ static const char *FixCase(const char *path, char *buf, size_t size) {
 
 static void *RealLibc(const char *name) {
     static void *h;
-    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    void *sym = dlsym(h, name);
-    if (!sym) sym = dlsym(RTLD_DEFAULT, name);
+    if (!h) {
+        void *(*realDlopen)(const char *, int) = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+        if (realDlopen) h = realDlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    }
+    void *sym = h ? dlsym(h, name) : NULL;
+    if (!sym) sym = dlsym(RTLD_NEXT, name);
     return sym;
+}
+
+#define EXPORT __attribute__((visibility("default")))
+
+// Case-insensitive dlopen for macOS UE4 binaries on iOS APFS (case-sensitive).
+// Critically resolves Stray's "../../../Engine/Binaries/ThirdParty/PhysX3/Mac/libAPEXFramework.dylib"
+// to "libApexFramework.dylib" on disk without relying on brittle hardcoded rewrites.
+EXPORT void *dlopen(const char *path, int mode) {
+    static void *(*realDlopen)(const char *, int);
+    if (!realDlopen) realDlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    if (!realDlopen) return NULL;
+    if (!path) return realDlopen(NULL, mode);
+
+    void *h = realDlopen(path, mode);
+    if (h) return h;
+
+    // 1. Try Redirect() (handles container path redirects + FixCase inside home)
+    char buf[PATH_MAX];
+    const char *redir = Redirect(path, buf, sizeof buf);
+    if (redir && redir != path && strcmp(redir, path) != 0) {
+        h = realDlopen(redir, mode);
+        if (h) {
+            NSLog(@"SHIM dlopen redirected: '%s' -> '%s' (OK)", path, redir);
+            return h;
+        }
+    }
+
+    // 2. If path is relative or in the app bundle, resolve directory components case-insensitively
+    //    against the actual current working directory / bundle root (e.g. libAPEXFramework -> libApexFramework).
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    if (base && *base) {
+        char dirBuf[PATH_MAX];
+        if (slash && slash > path) {
+            size_t dlen = (size_t)(slash - path);
+            if (dlen >= sizeof(dirBuf)) dlen = sizeof(dirBuf) - 1;
+            memcpy(dirBuf, path, dlen);
+            dirBuf[dlen] = '\0';
+        } else {
+            strlcpy(dirBuf, ".", sizeof(dirBuf));
+        }
+        static DIR *(*realOpendir)(const char *);
+        if (!realOpendir) realOpendir = RealLibc("opendir");
+        DIR *d = realOpendir ? realOpendir(dirBuf) : NULL;
+        if (d) {
+            struct dirent *e;
+            char candidate[PATH_MAX];
+            while ((e = readdir(d))) {
+                if (strcasecmp(e->d_name, base) == 0) {
+                    snprintf(candidate, sizeof(candidate), "%s/%s", dirBuf, e->d_name);
+                    h = realDlopen(candidate, mode);
+                    if (h) {
+                        NSLog(@"SHIM dlopen case-fixed: '%s' -> '%s' (OK)", path, candidate);
+                        closedir(d);
+                        return h;
+                    }
+                }
+            }
+            closedir(d);
+        }
+
+        // 3. Fallback: try known PhysX/Ogg/Vorbis exact-case basename inside <bundle>/Mac/Contents/UE4/...
+        if (!strcasecmp(base, "libAPEXFramework.dylib")) {
+            char exactBuf[PATH_MAX];
+            if (slash) {
+                snprintf(exactBuf, sizeof(exactBuf), "%.*s/libApexFramework.dylib", (int)(slash - path), path);
+            } else {
+                strlcpy(exactBuf, "libApexFramework.dylib", sizeof(exactBuf));
+            }
+            h = realDlopen(exactBuf, mode);
+            if (h) {
+                NSLog(@"SHIM dlopen APEX case-fixed: '%s' -> '%s' (OK)", path, exactBuf);
+                return h;
+            }
+        }
+        // 4. Fallback: try bare basename via @rpath (use exact case for APEXFramework)
+        const char *rpathBase = !strcasecmp(base, "libAPEXFramework.dylib") ? "libApexFramework.dylib" : base;
+        h = realDlopen(rpathBase, mode);
+        if (h) {
+            NSLog(@"SHIM dlopen basename fallback: '%s' -> '%s' (OK)", path, rpathBase);
+            return h;
+        }
+    }
+
+    NSLog(@"SHIM dlopen FAILED: '%s' (%s)", path, dlerror() ?: "unknown");
+    return NULL;
 }
 
 #define REAL(ret, name, ...) static ret (*real)(__VA_ARGS__); if (!real) real = RealLibc(name)
@@ -226,9 +352,22 @@ EXPORT int CC_SHA256_Final(unsigned char *md, CC_SHA256_CTX *c) {
     return 0;
 }
 
-// First 1000 distinct paths the app looks for and doesn't find (where does it expect its data?).
+// Log distinct non-boilerplate paths the app looks for and doesn't find (skipping UE4's hundreds
+// of optional .ini / Restricted / Platforms / AssetRegistry probes so real gameplay misses show up).
 static void LogMissing(const char *call, const char *path, int r) {
     if (r != -1 || errno != ENOENT || !path) return;
+    if (strcasestr(path, ".ini") ||
+        strcasestr(path, "Restricted/") ||
+        strcasestr(path, "Platforms/") ||
+        strcasestr(path, "AssetRegistry.bin") ||
+        strcasestr(path, "Content/Paks/MacNoEditor") ||
+        strcasestr(path, "/Config") ||
+        strcasestr(path, "icudt64l/lang/") ||
+        strcasestr(path, "icudt64l/region/") ||
+        strcasestr(path, "CrashReportClient") ||
+        strcasestr(path, "global.utoc")) {
+        return;
+    }
     static NSMutableSet *seen; static int n;
     @synchronized (NSNull.null) {
         if (n >= 1000) return;
@@ -256,10 +395,12 @@ EXPORT int open(const char *path, int flags, ...) {
     char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     int r = real(p, flags, mode);
-    int e = errno;
-    ProbeShaderAccess("open", path, p, r, e);
-    errno = e;
-    LogMissing("open", path, r);
+    if (gShimInRedirect == 0) {
+        int e = errno;
+        ProbeShaderAccess("open", path, p, r, e);
+        errno = e;
+        LogMissing("open", path, r);
+    }
     return r;
 }
 EXPORT FILE *fopen(const char *path, const char *m) {
@@ -267,9 +408,11 @@ EXPORT FILE *fopen(const char *path, const char *m) {
     char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     FILE *f = real(p, m);
-    int e = errno;
-    ProbeShaderAccess("fopen", path, p, f ? 0 : -1, e);
-    errno = e;
+    if (gShimInRedirect == 0) {
+        int e = errno;
+        ProbeShaderAccess("fopen", path, p, f ? 0 : -1, e);
+        errno = e;
+    }
     return f;
 }
 EXPORT int stat(const char *path, struct stat *st) {
@@ -277,10 +420,12 @@ EXPORT int stat(const char *path, struct stat *st) {
     char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     int r = real(p, st);
-    int e = errno;
-    ProbeShaderAccess("stat", path, p, r, e);
-    errno = e;
-    LogMissing("stat", path, r);
+    if (gShimInRedirect == 0) {
+        int e = errno;
+        ProbeShaderAccess("stat", path, p, r, e);
+        errno = e;
+        LogMissing("stat", path, r);
+    }
     return r;
 }
 EXPORT int access(const char *path, int m) {
@@ -288,10 +433,12 @@ EXPORT int access(const char *path, int m) {
     char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     int r = real(p, m);
-    int e = errno;
-    ProbeShaderAccess("access", path, p, r, e);
-    errno = e;
-    LogMissing("access", path, r);
+    if (gShimInRedirect == 0) {
+        int e = errno;
+        ProbeShaderAccess("access", path, p, r, e);
+        errno = e;
+        LogMissing("access", path, r);
+    }
     return r;
 }
 EXPORT DIR *opendir(const char *path) { REAL(DIR *, "opendir", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
@@ -383,12 +530,17 @@ char *shim_realpath(const char *path, char *out) {
 // NSProcessInfo.physicalMemory is handled in RuntimeHooks.
 #import <sys/sysctl.h>
 uint64_t ShimReportedMemory(void) {
-    static uint64_t v = UINT64_MAX;
-    if (v == UINT64_MAX) {
+    static _Atomic uint64_t v = UINT64_MAX;
+    uint64_t cur = v;
+    if (cur == UINT64_MAX) {
+        if (gShimInRedirect > 0) return 0;
+        gShimInRedirect++;
         NSNumber *gb = NSBundle.mainBundle.infoDictionary[@"SHIMReportedMemoryGB"];
-        v = gb ? (uint64_t)(gb.doubleValue * 1073741824.0) : 0;
+        cur = gb ? (uint64_t)(gb.doubleValue * 1073741824.0) : 0;
+        v = cur;
+        gShimInRedirect--;
     }
-    return v;
+    return cur;
 }
 EXPORT int sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen) {
     REAL(int, "sysctlbyname", const char *, void *, size_t *, void *, size_t);
@@ -419,10 +571,13 @@ EXPORT int sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp,
         return 0;
     }
     int r = real(name, old, oldlen, newp, newlen);
-    if (r == 0 && name && ShimReportedMemory() && (!strcmp(name, "hw.memsize") || !strcmp(name, "hw.physmem"))
+    if (r == 0 && name && (!strcmp(name, "hw.memsize") || !strcmp(name, "hw.physmem"))
         && old && oldlen && *oldlen >= sizeof(uint64_t)) {
-        *(uint64_t *)old = ShimReportedMemory();
-        NSLog(@"SHIM sysctl %s -> %.0f GB", name, ShimReportedMemory() / 1073741824.0);
+        uint64_t reported = ShimReportedMemory();
+        if (reported) {
+            *(uint64_t *)old = reported;
+            NSLog(@"SHIM sysctl %s -> %.0f GB", name, reported / 1073741824.0);
+        }
     }
     return r;
 }
@@ -468,6 +623,11 @@ EXPORT void exit(int code) {
         void *callers[64];
         int count = backtrace(callers, 64);
         char **symbols = backtrace_symbols(callers, count);
+        fprintf(stderr, "SHIM INTERCEPTED exit(%d)! Backtrace (%d frames):\n", code, count);
+        for (int i = 0; i < count; i++) {
+            fprintf(stderr, "  frame #%d: %s\n", i, symbols ? symbols[i] : "?");
+        }
+        fflush(stderr);
         NSLog(@"SHIM INTERCEPTED exit(%d)! Backtrace (%d frames):", code, count);
         for (int i = 0; i < count; i++) {
             NSLog(@"  frame #%d: %s", i, symbols ? symbols[i] : "?");
@@ -483,6 +643,11 @@ EXPORT void _exit(int code) {
         void *callers[64];
         int count = backtrace(callers, 64);
         char **symbols = backtrace_symbols(callers, count);
+        fprintf(stderr, "SHIM INTERCEPTED _exit(%d)! Backtrace (%d frames):\n", code, count);
+        for (int i = 0; i < count; i++) {
+            fprintf(stderr, "  frame #%d: %s\n", i, symbols ? symbols[i] : "?");
+        }
+        fflush(stderr);
         NSLog(@"SHIM INTERCEPTED _exit(%d)! Backtrace (%d frames):", code, count);
         for (int i = 0; i < count; i++) {
             NSLog(@"  frame #%d: %s", i, symbols ? symbols[i] : "?");
@@ -498,6 +663,11 @@ EXPORT void _Exit(int code) {
         void *callers[64];
         int count = backtrace(callers, 64);
         char **symbols = backtrace_symbols(callers, count);
+        fprintf(stderr, "SHIM INTERCEPTED _Exit(%d)! Backtrace (%d frames):\n", code, count);
+        for (int i = 0; i < count; i++) {
+            fprintf(stderr, "  frame #%d: %s\n", i, symbols ? symbols[i] : "?");
+        }
+        fflush(stderr);
         NSLog(@"SHIM INTERCEPTED _Exit(%d)! Backtrace (%d frames):", code, count);
         for (int i = 0; i < count; i++) {
             NSLog(@"  frame #%d: %s", i, symbols ? symbols[i] : "?");

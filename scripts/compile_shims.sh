@@ -26,7 +26,7 @@ TARGET="arm64-apple-ios17.0"
 ARCH="arm64"
 OPT_FLAGS="-O2 -fobjc-arc -Wno-incompatible-library-redeclaration -Wno-deprecated-declarations"
 
-echo "[1/5] Compiling libShim_AppKit.dylib..."
+echo "[1/7] Compiling libShim_AppKit.dylib..."
 xcrun -sdk "${SDK}" clang \
     -target "${TARGET}" \
     -arch "${ARCH}" \
@@ -39,12 +39,16 @@ xcrun -sdk "${SDK}" clang \
     -framework CoreGraphics \
     -framework Metal \
     -framework GameController \
+    -framework ImageIO \
+    -framework UniformTypeIdentifiers \
     -Wl,-reexport_framework,UIKit \
     "${SHIMS_DIR}/AppKit.m" \
+    "${SHIMS_DIR}/AppKit_Flat.m" \
     "${SHIMS_DIR}/AppKit_RuntimeHooks.m" \
+    "${SHIMS_DIR}/AppKit_Stats.m" \
     -o "${OUTPUT_DIR}/libShim_AppKit.dylib"
 
-echo "[2/5] Compiling libShim_IOKit.dylib..."
+echo "[2/7] Compiling libShim_IOKit.dylib..."
 xcrun -sdk "${SDK}" clang \
     -target "${TARGET}" \
     -arch "${ARCH}" \
@@ -52,11 +56,13 @@ xcrun -sdk "${SDK}" clang \
     -install_name @rpath/libShim_IOKit.dylib \
     ${OPT_FLAGS} \
     -framework Foundation \
+    -framework CoreFoundation \
     -framework Metal \
+    -Wl,-reexport_framework,IOKit \
     "${SHIMS_DIR}/IOKit.m" \
     -o "${OUTPUT_DIR}/libShim_IOKit.dylib"
 
-echo "[3/5] Compiling libShim_libSystem.dylib..."
+echo "[3/7] Compiling libShim_libSystem.dylib..."
 xcrun -sdk "${SDK}" clang \
     -target "${TARGET}" \
     -arch "${ARCH}" \
@@ -68,7 +74,7 @@ xcrun -sdk "${SDK}" clang \
     "${SHIMS_DIR}/libSystem.m" \
     -o "${OUTPUT_DIR}/libShim_libSystem.dylib"
 
-echo "[4/5] Compiling libShim_CoreGraphics.dylib..."
+echo "[4/7] Compiling libShim_CoreGraphics.dylib..."
 xcrun -sdk "${SDK}" clang \
     -target "${TARGET}" \
     -arch "${ARCH}" \
@@ -79,10 +85,11 @@ xcrun -sdk "${SDK}" clang \
     -framework CoreGraphics \
     -framework UIKit \
     -framework Metal \
+    -Wl,-reexport_framework,CoreGraphics \
     "${SHIMS_DIR}/CoreGraphics.m" \
     -o "${OUTPUT_DIR}/libShim_CoreGraphics.dylib"
 
-echo "[5/5] Compiling libShim_Metal.dylib..."
+echo "[5/7] Compiling libShim_Metal.dylib..."
 xcrun -sdk "${SDK}" clang \
     -target "${TARGET}" \
     -arch "${ARCH}" \
@@ -93,6 +100,32 @@ xcrun -sdk "${SDK}" clang \
     -framework Metal \
     "${SHIMS_DIR}/Metal.m" \
     -o "${OUTPUT_DIR}/libShim_Metal.dylib"
+
+echo "[6/7] Compiling libShim_CoreAudio.dylib..."
+xcrun -sdk "${SDK}" clang \
+    -target "${TARGET}" \
+    -arch "${ARCH}" \
+    -dynamiclib \
+    -install_name @rpath/libShim_CoreAudio.dylib \
+    ${OPT_FLAGS} \
+    -framework Foundation \
+    -framework AVFoundation \
+    -framework AudioToolbox \
+    "${SHIMS_DIR}/CoreAudio.m" \
+    -o "${OUTPUT_DIR}/libShim_CoreAudio.dylib"
+
+echo "[7/7] Compiling libShim_AudioToolbox.dylib..."
+xcrun -sdk "${SDK}" clang \
+    -target "${TARGET}" \
+    -arch "${ARCH}" \
+    -dynamiclib \
+    -install_name @rpath/libShim_AudioToolbox.dylib \
+    ${OPT_FLAGS} \
+    -framework Foundation \
+    -framework AVFoundation \
+    -Wl,-reexport_framework,AudioToolbox \
+    "${SHIMS_DIR}/AudioToolbox.m" \
+    -o "${OUTPUT_DIR}/libShim_AudioToolbox.dylib"
 
 echo "===================================================================="
 echo " Verifying Generated Dynamic Libraries"

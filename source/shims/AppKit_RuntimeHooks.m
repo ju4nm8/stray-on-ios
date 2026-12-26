@@ -23,7 +23,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 // Process-level fixes for Mac binaries on iOS, installed before main() runs.
 // - Bundle path: Info.plist SHIMMacRoot = "Mac" means the Mac app tree lives in
 //   <app>/Mac/Contents; -[NSBundle bundlePath]/executablePath/resourcePath on the main bundle
@@ -37,6 +36,9 @@
 #import <objc/runtime.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 enum { MONO_AOT_MODE_INTERP_ONLY = 8 };
 
@@ -267,6 +269,20 @@ static id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
 
 // Log Metal shader-library and function creation failures (Mac-built shaders on iOS).
 static IMP gLibData, gLibURL, gFnConst, gFnDesc;
+static atomic_int gLibDataOk, gLibDataRetried, gLibDataFail, gBufOk, gBufFail, gBufBprOk, gBufBprFail;
+static atomic_long gDrawPrim, gDrawIdx, gDrawIdxInst, gDrawIdxBaseV, gDrawIndir, gDispatchTG, gDispatchThr;
+static NSMutableDictionary<NSString *, NSNumber *> *gTexViewHist;
+
+static void ShimRecordTexView(MTLPixelFormat src, MTLPixelFormat req, MTLPixelFormat fin, BOOL ok) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gTexViewHist = [NSMutableDictionary new]; });
+    NSString *key = [NSString stringWithFormat:@"%lu->%lu->%lu_%s",
+                     (unsigned long)src, (unsigned long)req, (unsigned long)fin, ok ? "ok" : "nil"];
+    @synchronized (gTexViewHist) {
+        gTexViewHist[key] = @(gTexViewHist[key].intValue + 1);
+    }
+}
+
 static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibData)(self, _cmd, data, &e);
@@ -279,21 +295,28 @@ static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) 
         dispatch_data_t d = dispatch_data_create(ios.bytes, ios.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         NSError *e2 = nil;
         lib = ((id (*)(id, SEL, id, NSError **))gLibData)(self, _cmd, d, &e2);
-        static int retried;
-        if (!retried++) NSLog(@"SHIM Metal Mac metallib retried as iOS -> %@ %@", lib ? @"ok" : @"FAILED", e2 ?: @"");
-        if (lib) e = nil;
-    }
-    static int ok;
-    static int failed;
-    if (!lib) {
-        NSLog(@"SHIM Metal newLibraryWithData (%zu bytes) FAILED: %@", dispatch_data_get_size(data), e);
-        if (failed++ < 3) {  // keep a few for inspection: Documents/shimdump/lib<N>.bin
-            NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shimdump"];
-            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            [(NSData *)data writeToFile:[dir stringByAppendingFormat:@"/lib%d.bin", failed] atomically:NO];
+        if (lib) {
+            atomic_fetch_add(&gLibDataRetried, 1);
+            static int retried;
+            if (!retried++) NSLog(@"SHIM Metal Mac metallib retried as iOS -> ok");
+            e = nil;
+        } else {
+            static int retriedFail;
+            if (retriedFail++ < 5) NSLog(@"SHIM Metal Mac metallib retried as iOS -> FAILED %@", e2 ?: @"");
         }
     }
-    else if (!ok++) NSLog(@"SHIM Metal newLibraryWithData ok (first), functions: %@", [[lib functionNames] subarrayWithRange:NSMakeRange(0, MIN(3, [lib functionNames].count))]);
+    if (!lib) {
+        int failed = atomic_fetch_add(&gLibDataFail, 1);
+        NSLog(@"SHIM Metal newLibraryWithData (%zu bytes) FAILED: %@", dispatch_data_get_size(data), e);
+        if (failed < 3) {  // keep a few for inspection: Documents/shimdump/lib<N>.bin
+            NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shimdump"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            [(NSData *)data writeToFile:[dir stringByAppendingFormat:@"/lib%d.bin", failed + 1] atomically:NO];
+        }
+    } else {
+        int ok = atomic_fetch_add(&gLibDataOk, 1);
+        if (ok == 0) NSLog(@"SHIM Metal newLibraryWithData ok (first), functions: %@", [[lib functionNames] subarrayWithRange:NSMakeRange(0, MIN(3, [lib functionNames].count))]);
+    }
     if (error) *error = e;
     return lib;
 }
@@ -319,16 +342,56 @@ static id ShimFnDesc(id self, SEL _cmd, id desc, NSError **error) {
     return f;
 }
 
-// Mac games pick shader sets and pixel formats by Mac GPU family (Mac1 = Intel/AMD, Mac2 = Apple Silicon).
-// In UE4's ToSRGBFormat, claiming MTLGPUFamilyMac2 allows desktop Apple Silicon Metal shader paths.
-// We must NOT return NO for MTLGPUFamilyApple1 (nor claim Mac1), which caused UE4 to assume legacy Intel/AMD
-// and convert R8Unorm into RGBA8Unorm_sRGB, violating Metal's texture view compatibility rules.
-static IMP gSupportsFamily;
-static BOOL ShimSupportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
-    if (family == MTLGPUFamilyMac2) {
-        return YES;
+// Verified via disassembly of ToSRGBFormat(mtlpp::PixelFormat) at 0x1012306ac..0x101230914:
+// - There are exactly two supportsFamily: call sites in Stray-Mac-Shipping:
+//     0x10123071c: MTLGPUFamilyApple1 (1001)
+//     0x10123079c: MTLGPUFamilyMac1   (2001)
+// - The Apple1 jump table (0x103e4d5ce) ALREADY maps BC1(130)->131, BC2(132)->133,
+//   BC3(134)->135, BC7(152)->153, ASTC, and R8Unorm(10)->R8Unorm_sRGB(11).
+// - Returning NO for Apple1 would fall into Mac1 which turns R8Unorm(10) into RGBA8Unorm(70).
+// - Claiming Mac2 (2002) enables Apple Silicon Metal feature paths while keeping Apple1 truthful.
+static IMP gSupportsFamily, gSupportsFeatureSet;
+static BOOL ShimIsDepth24Stencil8Supported(id self, SEL _cmd) { return NO; }
+static BOOL ShimIsLowPower(id self, SEL _cmd) { return NO; }
+static BOOL ShimIsHeadless(id self, SEL _cmd) { return NO; }
+static BOOL ShimIsRemovable(id self, SEL _cmd) { return NO; }
+static BOOL ShimHasUnifiedMemory(id self, SEL _cmd) { return YES; }
+static unsigned long long ShimRecMaxWorkingSet(id self, SEL _cmd) {
+    unsigned long long m = NSProcessInfo.processInfo.physicalMemory;
+    return m > 0 ? m : (8ULL * 1024ULL * 1024ULL * 1024ULL);
+}
+static BOOL ShimSupportsFeatureSet(id self, SEL _cmd, NSUInteger fs) {
+    // Log every query (small bounded set) and report true Apple Silicon macOS GPUFamily support
+    static NSMutableSet *seen;
+    @synchronized (NSNull.null) {
+        if (!seen) seen = [NSMutableSet new];
+        NSNumber *k = @(fs);
+        if (![seen containsObject:k]) {
+            [seen addObject:k];
+            BOOL orig = gSupportsFeatureSet ? ((BOOL (*)(id, SEL, NSUInteger))gSupportsFeatureSet)(self, _cmd, fs) : NO;
+            // macOS_GPUFamily1_v1..v4 = 10000,10001,10003,10004; macOS_GPUFamily2_v1 = 10005
+            // macOS_ReadWriteTextureTier2 = 10002
+            BOOL ret = (fs >= 10000 && fs <= 10005) ? YES : orig;
+            NSLog(@"SHIM MTLDevice supportsFeatureSet:(%lu) orig=%d -> ret=%d", (unsigned long)fs, orig, ret);
+        }
     }
-    return ((BOOL (*)(id, SEL, MTLGPUFamily))gSupportsFamily)(self, _cmd, family);
+    if (fs >= 10000 && fs <= 10005) return YES;
+    return gSupportsFeatureSet ? ((BOOL (*)(id, SEL, NSUInteger))gSupportsFeatureSet)(self, _cmd, fs) : NO;
+}
+static IMP gSupportsFamily_UNUSED; // removed duplicate
+static BOOL ShimSupportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
+    BOOL orig = ((BOOL (*)(id, SEL, MTLGPUFamily))gSupportsFamily)(self, _cmd, family);
+    BOOL ret = (family == MTLGPUFamilyMac2 || family == MTLGPUFamilyMac1) ? YES : orig;
+    static NSMutableSet *seen;
+    @synchronized (NSNull.null) {
+        if (!seen) seen = [NSMutableSet new];
+        NSNumber *k = @(family);
+        if (![seen containsObject:k]) {
+            [seen addObject:k];
+            NSLog(@"SHIM MTLDevice supportsFamily:(%ld) orig=%d -> ret=%d", (long)family, orig, ret);
+        }
+    }
+    return ret;
 }
 
 static IMP gTexNewView1, gTexNewView2;
@@ -369,8 +432,9 @@ static id ShimTexNewView1(id self, SEL _cmd, MTLPixelFormat format) {
         format = srcFmt;
     }
     id view = ((id (*)(id, SEL, MTLPixelFormat))gTexNewView1)(self, _cmd, format);
+    ShimRecordTexView(srcFmt, reqFmt, format, view != nil);
     static int sViewCount = 0;
-    if (sViewCount++ < 30 || view == nil) {
+    if (sViewCount++ < 15 || view == nil) {
         NSLog(@"SHIM TextureView: src=%lu req=%lu final=%lu -> %@", (unsigned long)srcFmt, (unsigned long)reqFmt, (unsigned long)format, view ? @"OK" : @"FAILED(nil)");
     }
     return view;
@@ -385,14 +449,348 @@ static id ShimTexNewView2(id self, SEL _cmd, MTLPixelFormat format, MTLTextureTy
         format = srcFmt;
     }
     id view = ((id (*)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange))gTexNewView2)(self, _cmd, format, type, levels, slices);
+    ShimRecordTexView(srcFmt, reqFmt, format, view != nil);
     static int sView2Count = 0;
-    if (sView2Count++ < 30 || view == nil) {
+    if (sView2Count++ < 15 || view == nil) {
         NSLog(@"SHIM TextureView (ext): src=%lu req=%lu final=%lu type=%lu -> %@", (unsigned long)srcFmt, (unsigned long)reqFmt, (unsigned long)format, (unsigned long)type, view ? @"OK" : @"FAILED(nil)");
     }
     return view;
 }
 
-static IMP gLibFile, gLibSource, gC4Lib;
+static atomic_int gRpsOk, gRpsFail, gCpsOk, gCpsFail, gTexTotal, gTexFail;
+static NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *gTexHist; // key="fmt_type" -> [count, maxW, maxH, maxD, maxMips]
+
+static void ShimRecordTexMetric(MTLTextureDescriptor *desc, id<MTLTexture> tex) {
+    atomic_fetch_add(&gTexTotal, 1);
+    if (!tex) { atomic_fetch_add(&gTexFail, 1); return; }
+    if (!desc) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gTexHist = [NSMutableDictionary new]; });
+    NSString *key = [NSString stringWithFormat:@"%lu_t%lu_m%lu",
+                     (unsigned long)desc.pixelFormat,
+                     (unsigned long)desc.textureType,
+                     (unsigned long)desc.storageMode];
+    @synchronized (gTexHist) {
+        NSMutableArray<NSNumber *> *e = gTexHist[key];
+        if (!e) {
+            e = [@[@0, @0, @0, @0, @0] mutableCopy];
+            gTexHist[key] = e;
+        }
+        e[0] = @(e[0].intValue + 1);
+        if ((int)desc.width > e[1].intValue) e[1] = @((int)desc.width);
+        if ((int)desc.height > e[2].intValue) e[2] = @((int)desc.height);
+        if ((int)desc.depth > e[3].intValue) e[3] = @((int)desc.depth);
+        if ((int)desc.mipmapLevelCount > e[4].intValue) e[4] = @((int)desc.mipmapLevelCount);
+    }
+}
+
+static void ShimDumpTexMetrics(const char *tag) {
+    NSLog(@"SHIM METRICS [%s]: tex=%d (fail=%d) buf=%d (fail=%d) bufBpr=%d (fail=%d) lib=%d (retried=%d fail=%d) rpsOk=%d rpsFail=%d cpsOk=%d cpsFail=%d",
+          tag, atomic_load(&gTexTotal), atomic_load(&gTexFail),
+          atomic_load(&gBufOk), atomic_load(&gBufFail),
+          atomic_load(&gBufBprOk), atomic_load(&gBufBprFail),
+          atomic_load(&gLibDataOk), atomic_load(&gLibDataRetried), atomic_load(&gLibDataFail),
+          atomic_load(&gRpsOk), atomic_load(&gRpsFail),
+          atomic_load(&gCpsOk), atomic_load(&gCpsFail));
+    NSLog(@"SHIM DRAW [%s]: drawPrim=%ld drawIdx=%ld drawIdxInst=%ld drawIdxBaseV=%ld drawIndir=%ld dispatchTG=%ld dispatchThr=%ld",
+          tag, atomic_load(&gDrawPrim), atomic_load(&gDrawIdx), atomic_load(&gDrawIdxInst),
+          atomic_load(&gDrawIdxBaseV), atomic_load(&gDrawIndir),
+          atomic_load(&gDispatchTG), atomic_load(&gDispatchThr));
+    if (gTexViewHist) {
+        NSDictionary *vsnap;
+        @synchronized (gTexViewHist) { vsnap = [gTexViewHist copy]; }
+        NSArray *vkeys = [[vsnap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableString *vs = [NSMutableString new];
+        for (NSString *k in vkeys) [vs appendFormat:@"%@:%@ ", k, vsnap[k]];
+        NSLog(@"SHIM TEXVIEW [%s] %@", tag, vs);
+    }
+    if (!gTexHist) return;
+    NSDictionary *snap;
+    @synchronized (gTexHist) { snap = [gTexHist copy]; }
+    NSArray *keys = [[snap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *k in keys) {
+        NSArray<NSNumber *> *e = snap[k];
+        NSLog(@"SHIM TEXHIST [%s] %@ count=%d max=%dx%dx%d mips=%d",
+              tag, k, e[0].intValue, e[1].intValue, e[2].intValue, e[3].intValue, e[4].intValue);
+    }
+}
+
+static IMP gSetFBOnly;
+static void ShimSetFBOnly(CAMetalLayer *self, SEL _cmd, BOOL fbOnly) {
+    if ([NSBundle.mainBundle.infoDictionary[@"SHIMCaptureFrames"] boolValue]) {
+        fbOnly = NO;
+    }
+    ((void (*)(id, SEL, BOOL))gSetFBOnly)(self, _cmd, fbOnly);
+}
+
+static IMP gPresentDrawable, gPresentDrawableAtTime, gPresentDrawableMinDur, gDrawablePresent, gDrawablePresentAtTime, gDrawablePresentMinDur;
+static id<MTLCommandQueue> gShotQueue;
+static CFAbsoluteTime gAppLaunchTime = 0;
+static atomic_int gNextShotIdx = 0;
+static const double kShotTimes[] = {24.0, 40.0, 50.0, 62.0};
+static const int kShotCount = 4;
+
+static void ShimSaveBGRA8ToPNG(const uint8_t *bytes, size_t width, size_t height, size_t bpr, NSString *path) {
+    size_t outLen = width * height * 4;
+    uint8_t *rgba = (uint8_t *)malloc(outLen);
+    if (!rgba) return;
+    for (size_t y = 0; y < height; y++) {
+        const uint8_t *src = bytes + y * bpr;
+        uint8_t *dst = rgba + y * width * 4;
+        for (size_t x = 0; x < width; x++) {
+            dst[x * 4 + 0] = src[x * 4 + 2]; // R <- B
+            dst[x * 4 + 1] = src[x * 4 + 1]; // G
+            dst[x * 4 + 2] = src[x * 4 + 0]; // B <- R
+            dst[x * 4 + 3] = 255;            // A
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, width, height, 8, width * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault);
+    if (ctx) {
+        CGImageRef img = CGBitmapContextCreateImage(ctx);
+        if (img) {
+            NSURL *url = [NSURL fileURLWithPath:path];
+            CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                         (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+            if (dest) {
+                CGImageDestinationAddImage(dest, img, NULL);
+                BOOL ok = CGImageDestinationFinalize(dest);
+                NSLog(@"SHIM SHOT saved %@ (%zux%zu) -> %d", path.lastPathComponent, width, height, ok);
+                CFRelease(dest);
+            }
+            CGImageRelease(img);
+        }
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+    free(rgba);
+}
+
+static void ShimMaybeCaptureDrawable(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable, const char *via) {
+    if (gAppLaunchTime <= 0 || ![NSBundle.mainBundle.infoDictionary[@"SHIMCaptureFrames"] boolValue]) return;
+    static int sLoggedVia;
+    if (sLoggedVia++ < 3) {
+        NSLog(@"SHIM PRESENT seen via=%s cb=%p drawable=%p (%@)", via, cb, drawable, NSStringFromClass(object_getClass(drawable)));
+    }
+    int cur = atomic_load(&gNextShotIdx);
+    if (cur >= kShotCount) return;
+    double elapsed = CFAbsoluteTimeGetCurrent() - gAppLaunchTime;
+    if (elapsed < kShotTimes[cur]) return;
+    if (!atomic_compare_exchange_strong(&gNextShotIdx, &cur, cur + 1)) return;
+    int shotNum = cur + 1;
+    if (![(id)drawable respondsToSelector:@selector(texture)]) {
+        NSLog(@"SHIM SHOT #%d skipped: no texture selector", shotNum);
+        return;
+    }
+    id<MTLTexture> tex = [(id<CAMetalDrawable>)drawable texture];
+    if (!tex || tex.pixelFormat != MTLPixelFormatBGRA8Unorm || tex.framebufferOnly) {
+        NSLog(@"SHIM SHOT #%d skipped: tex=%p fmt=%lu fbOnly=%d", shotNum, tex, tex ? (unsigned long)tex.pixelFormat : 0, tex ? tex.framebufferOnly : -1);
+        return;
+    }
+    size_t w = tex.width, h = tex.height;
+    size_t bpr = ((w * 4) + 255) & ~(size_t)255;
+    id<MTLBuffer> readBuf = [tex.device newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+    if (!readBuf) return;
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/stray"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *outPath = [dir stringByAppendingFormat:@"/shot_%d.png", shotNum];
+    id<MTLCommandBuffer> useCB = cb;
+    BOOL commitOwn = NO;
+    if (!useCB && gShotQueue) {
+        useCB = [gShotQueue commandBuffer];
+        commitOwn = YES;
+    }
+    if (!useCB) return;
+    id<MTLBlitCommandEncoder> blit = [useCB blitCommandEncoder];
+    if (!blit) return;
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                 toBuffer:readBuf destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h];
+    [blit endEncoding];
+    [useCB addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            ShimSaveBGRA8ToPNG((const uint8_t *)readBuf.contents, w, h, bpr, outPath);
+        });
+    }];
+    if (commitOwn) {
+        [useCB commit];
+    }
+}
+
+static void ShimPresentDrawable(id<MTLCommandBuffer> self, SEL _cmd, id<MTLDrawable> drawable) {
+    ShimMaybeCaptureDrawable(self, drawable, "cb:presentDrawable:");
+    ((void (*)(id, SEL, id))gPresentDrawable)(self, _cmd, drawable);
+}
+static void ShimPresentDrawableAtTime(id<MTLCommandBuffer> self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) {
+    ShimMaybeCaptureDrawable(self, drawable, "cb:presentDrawable:atTime:");
+    ((void (*)(id, SEL, id, CFTimeInterval))gPresentDrawableAtTime)(self, _cmd, drawable, t);
+}
+static void ShimPresentDrawableMinDur(id<MTLCommandBuffer> self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) {
+    ShimMaybeCaptureDrawable(self, drawable, "cb:presentDrawable:afterMinimumDuration:");
+    ((void (*)(id, SEL, id, CFTimeInterval))gPresentDrawableMinDur)(self, _cmd, drawable, d);
+}
+static void ShimDrawablePresent(id<MTLDrawable> self, SEL _cmd) {
+    ShimMaybeCaptureDrawable(nil, self, "drawable:present");
+    ((void (*)(id, SEL))gDrawablePresent)(self, _cmd);
+}
+static void ShimDrawablePresentAtTime(id<MTLDrawable> self, SEL _cmd, CFTimeInterval t) {
+    ShimMaybeCaptureDrawable(nil, self, "drawable:presentAtTime:");
+    ((void (*)(id, SEL, CFTimeInterval))gDrawablePresentAtTime)(self, _cmd, t);
+}
+static void ShimDrawablePresentMinDur(id<MTLDrawable> self, SEL _cmd, CFTimeInterval d) {
+    ShimMaybeCaptureDrawable(nil, self, "drawable:presentAfterMinimumDuration:");
+    ((void (*)(id, SEL, CFTimeInterval))gDrawablePresentMinDur)(self, _cmd, d);
+}
+
+static IMP gLibFile, gLibSource, gC4Lib, gNewRPS, gNewRPSOpts, gNewRPSCB, gNewRPSOptsCB, gNewCPS, gNewCPSOpts, gNewCPSCB, gNewCPSOptsCB, gNewCPSDesc, gNewCPSDescCB;
+static id ShimNewRPS(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, NSError **error) {
+    NSError *e = nil;
+    id pso = ((id (*)(id, SEL, id, NSError **))gNewRPS)(self, _cmd, desc, &e);
+    if (pso) atomic_fetch_add(&gRpsOk, 1);
+    else {
+        atomic_fetch_add(&gRpsFail, 1);
+        static int n;
+        if (n++ < 40) {
+            NSLog(@"SHIM Metal RenderPSO FAILED (#%d) label='%@' vs='%@' fs='%@' err=%@",
+                  n, desc.label, desc.vertexFunction.name, desc.fragmentFunction.name, e);
+        }
+    }
+    if (error) *error = e;
+    return pso;
+}
+static id ShimNewRPSOpts(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, id *refl, NSError **error) {
+    NSError *e = nil;
+    id pso = ((id (*)(id, SEL, id, MTLPipelineOption, id *, NSError **))gNewRPSOpts)(self, _cmd, desc, opts, refl, &e);
+    if (pso) atomic_fetch_add(&gRpsOk, 1);
+    else {
+        atomic_fetch_add(&gRpsFail, 1);
+        static int n;
+        if (n++ < 40) {
+            NSLog(@"SHIM Metal RenderPSO(opts) FAILED (#%d) label='%@' vs='%@' fs='%@' err=%@",
+                  n, desc.label, desc.vertexFunction.name, desc.fragmentFunction.name, e);
+        }
+    }
+    if (error) *error = e;
+    return pso;
+}
+static void ShimNewRPSCB(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLNewRenderPipelineStateCompletionHandler cb) {
+    NSString *lbl = desc.label, *vs = desc.vertexFunction.name, *fs = desc.fragmentFunction.name;
+    ((void (*)(id, SEL, id, MTLNewRenderPipelineStateCompletionHandler))gNewRPSCB)(self, _cmd, desc, ^(id<MTLRenderPipelineState> pso, NSError *e) {
+        if (pso) atomic_fetch_add(&gRpsOk, 1);
+        else {
+            atomic_fetch_add(&gRpsFail, 1);
+            static atomic_int n;
+            int idx = atomic_fetch_add(&n, 1) + 1;
+            if (idx <= 40) {
+                NSLog(@"SHIM Metal RenderPSO(async) FAILED (#%d) label='%@' vs='%@' fs='%@' err=%@", idx, lbl, vs, fs, e);
+            }
+        }
+        if (cb) cb(pso, e);
+    });
+}
+static void ShimNewRPSOptsCB(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, MTLNewRenderPipelineStateWithReflectionCompletionHandler cb) {
+    NSString *lbl = desc.label, *vs = desc.vertexFunction.name, *fs = desc.fragmentFunction.name;
+    ((void (*)(id, SEL, id, MTLPipelineOption, MTLNewRenderPipelineStateWithReflectionCompletionHandler))gNewRPSOptsCB)(self, _cmd, desc, opts, ^(id<MTLRenderPipelineState> pso, MTLAutoreleasedRenderPipelineReflection refl, NSError *e) {
+        if (pso) atomic_fetch_add(&gRpsOk, 1);
+        else {
+            atomic_fetch_add(&gRpsFail, 1);
+            static atomic_int n;
+            int idx = atomic_fetch_add(&n, 1) + 1;
+            if (idx <= 40) {
+                NSLog(@"SHIM Metal RenderPSO(async,opts) FAILED (#%d) label='%@' vs='%@' fs='%@' err=%@", idx, lbl, vs, fs, e);
+            }
+        }
+        if (cb) cb(pso, refl, e);
+    });
+}
+static id ShimNewCPS(id self, SEL _cmd, id<MTLFunction> fn, NSError **error) {
+    NSError *e = nil;
+    id pso = ((id (*)(id, SEL, id, NSError **))gNewCPS)(self, _cmd, fn, &e);
+    if (pso) atomic_fetch_add(&gCpsOk, 1);
+    else {
+        atomic_fetch_add(&gCpsFail, 1);
+        static int n;
+        if (n++ < 40) {
+            NSLog(@"SHIM Metal ComputePSO FAILED (#%d) fn='%@' err=%@", n, fn.name, e);
+        }
+    }
+    if (error) *error = e;
+    return pso;
+}
+static id ShimNewCPSOpts(id self, SEL _cmd, id<MTLFunction> fn, MTLPipelineOption opts, id *refl, NSError **error) {
+    NSError *e = nil;
+    id pso = ((id (*)(id, SEL, id, MTLPipelineOption, id *, NSError **))gNewCPSOpts)(self, _cmd, fn, opts, refl, &e);
+    if (pso) atomic_fetch_add(&gCpsOk, 1);
+    else {
+        atomic_fetch_add(&gCpsFail, 1);
+        static int n;
+        if (n++ < 40) {
+            NSLog(@"SHIM Metal ComputePSO(opts) FAILED (#%d) fn='%@' err=%@", n, fn.name, e);
+        }
+    }
+    if (error) *error = e;
+    return pso;
+}
+static void ShimNewCPSCB(id self, SEL _cmd, id<MTLFunction> fn, MTLNewComputePipelineStateCompletionHandler cb) {
+    NSString *fnName = fn.name;
+    ((void (*)(id, SEL, id, MTLNewComputePipelineStateCompletionHandler))gNewCPSCB)(self, _cmd, fn, ^(id<MTLComputePipelineState> pso, NSError *e) {
+        if (pso) atomic_fetch_add(&gCpsOk, 1);
+        else {
+            atomic_fetch_add(&gCpsFail, 1);
+            static atomic_int n;
+            int idx = atomic_fetch_add(&n, 1) + 1;
+            if (idx <= 40) {
+                NSLog(@"SHIM Metal ComputePSO(async) FAILED (#%d) fn='%@' err=%@", idx, fnName, e);
+            }
+        }
+        if (cb) cb(pso, e);
+    });
+}
+static void ShimNewCPSOptsCB(id self, SEL _cmd, id<MTLFunction> fn, MTLPipelineOption opts, MTLNewComputePipelineStateWithReflectionCompletionHandler cb) {
+    NSString *fnName = fn.name;
+    ((void (*)(id, SEL, id, MTLPipelineOption, MTLNewComputePipelineStateWithReflectionCompletionHandler))gNewCPSOptsCB)(self, _cmd, fn, opts, ^(id<MTLComputePipelineState> pso, MTLAutoreleasedComputePipelineReflection refl, NSError *e) {
+        if (pso) atomic_fetch_add(&gCpsOk, 1);
+        else {
+            atomic_fetch_add(&gCpsFail, 1);
+            static atomic_int n;
+            int idx = atomic_fetch_add(&n, 1) + 1;
+            if (idx <= 40) {
+                NSLog(@"SHIM Metal ComputePSO(async,opts) FAILED (#%d) fn='%@' err=%@", idx, fnName, e);
+            }
+        }
+        if (cb) cb(pso, refl, e);
+    });
+}
+static id ShimNewCPSDesc(id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, id *refl, NSError **error) {
+    NSError *e = nil;
+    id pso = ((id (*)(id, SEL, id, MTLPipelineOption, id *, NSError **))gNewCPSDesc)(self, _cmd, desc, opts, refl, &e);
+    if (pso) atomic_fetch_add(&gCpsOk, 1);
+    else {
+        atomic_fetch_add(&gCpsFail, 1);
+        static int n;
+        if (n++ < 40) {
+            NSLog(@"SHIM Metal ComputePSO(desc) FAILED (#%d) label='%@' fn='%@' err=%@", n, desc.label, desc.computeFunction.name, e);
+        }
+    }
+    if (error) *error = e;
+    return pso;
+}
+static void ShimNewCPSDescCB(id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, MTLNewComputePipelineStateWithReflectionCompletionHandler cb) {
+    NSString *lbl = desc.label, *fnName = desc.computeFunction.name;
+    ((void (*)(id, SEL, id, MTLPipelineOption, MTLNewComputePipelineStateWithReflectionCompletionHandler))gNewCPSDescCB)(self, _cmd, desc, opts, ^(id<MTLComputePipelineState> pso, MTLAutoreleasedComputePipelineReflection refl, NSError *e) {
+        if (pso) atomic_fetch_add(&gCpsOk, 1);
+        else {
+            atomic_fetch_add(&gCpsFail, 1);
+            static atomic_int n;
+            int idx = atomic_fetch_add(&n, 1) + 1;
+            if (idx <= 40) {
+                NSLog(@"SHIM Metal ComputePSO(desc,async) FAILED (#%d) label='%@' fn='%@' err=%@", idx, lbl, fnName, e);
+            }
+        }
+        if (cb) cb(pso, refl, e);
+    });
+}
 static id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibFile)(self, _cmd, path, &e);
@@ -456,6 +854,7 @@ static void ShimLogTexManagedFix(MTLTextureDescriptor *desc, const char *where, 
 
 static void ShimLogTextureCreation(MTLTextureDescriptor *desc, id<MTLTexture> tex, const char *where) {
     if (!desc) return;
+    ShimRecordTexMetric(desc, tex);
     static int sLoggedCount = 0;
     static NSMutableSet *sSeenFormats = nil;
     if (!sSeenFormats) sSeenFormats = [NSMutableSet new];
@@ -481,6 +880,27 @@ static void ShimLogTextureCreation(MTLTextureDescriptor *desc, id<MTLTexture> te
     }
 }
 
+static BOOL ShimFormatSupportsPixelFormatView(MTLPixelFormat fmt) {
+    switch (fmt) {
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatR8Unorm:
+        case MTLPixelFormatR8Unorm_sRGB:
+        case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatRG8Unorm_sRGB:
+        case 260: // Depth32Float_Stencil8
+        case 130: case 131: // BC1
+        case 132: case 133: // BC2
+        case 134: case 135: // BC3
+        case 152: case 153: // BC7
+            return YES;
+        default:
+            return (fmt >= 186 && fmt <= 218); // ASTC sRGB/LDR pairs
+    }
+}
+
 static void ShimSanitizeTexDesc(MTLTextureDescriptor *desc, const char *where) {
     if (!desc) return;
     if ([desc storageMode] == 1) { // MTLStorageModeManaged
@@ -489,26 +909,135 @@ static void ShimSanitizeTexDesc(MTLTextureDescriptor *desc, const char *where) {
     }
     NSUInteger opts = [desc resourceOptions];
     if ((opts & MTLResourceStorageModeMask) == kManagedOption) {
-        [desc setResourceOptions:(opts & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared];
+        [desc setResourceOptions:(opts & ~MTLResourceStorageModeMask) | MTLStorageModeShared];
     }
-    // Ensure MTLTextureUsagePixelFormatView is enabled so views (e.g. sRGB/linear, stencil) can legally be created
-    desc.usage |= MTLTextureUsagePixelFormatView;
+    // Only request MTLTextureUsagePixelFormatView when the texture can legally be viewed
+    // with a different pixel format (sRGB/linear or depth/stencil) and is NOT memoryless.
+    // Avoids disabling Apple Silicon lossless compression on unrelated render targets & buffers.
+    if (desc.storageMode != MTLStorageModeMemoryless &&
+        (desc.usage & MTLTextureUsageShaderRead) &&
+        !(desc.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead) &&
+          desc.pixelFormat != 260 &&
+          desc.pixelFormat != MTLPixelFormatRGBA8Unorm &&
+          desc.pixelFormat != MTLPixelFormatBGRA8Unorm) &&
+        ShimFormatSupportsPixelFormatView(desc.pixelFormat)) {
+        desc.usage |= MTLTextureUsagePixelFormatView;
+    }
 }
 
-static IMP gBufLen, gBufBytes, gBufNoCopy, gHeapBufSizeAlign;
 static IMP gTexSetMode, gTexSetOpts, gHeapSetMode, gHeapSetOpts;
 static IMP gDevHeapTexSizeAlign, gDevNewTex, gDevNewTexIOSurface, gDevNewHeap;
 static IMP gHeapNewBuf, gHeapNewBufOffset, gHeapNewTex, gHeapNewTexOffset;
 static IMP gTexValidateWithDevice;
 
+static IMP gBufLen, gBufBytes, gBufNoCopy, gHeapBufSizeAlign, gBufNewTexOffsetBPR;
+static id ShimNewTexOffsetBPR(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bpr) {
+    id<MTLBuffer> buf = (id<MTLBuffer>)self;
+    ShimSanitizeTexDesc(desc, "buf newTextureWithDescriptor:offset:bytesPerRow:");
+    // Enforce linear texture rules on iOS Metal
+    NSUInteger align = [buf.device minimumLinearTextureAlignmentForPixelFormat:desc.pixelFormat];
+    if (align == 0) align = 16;
+    static atomic_int sAlignWarn, sOddH;
+    if ((offset % align) != 0 || (bpr % align) != 0 || (offset + bpr * desc.height) > buf.length) {
+        int n = atomic_fetch_add(&sAlignWarn, 1);
+        if (n < 20) {
+            NSLog(@"SHIM TEX [buf_bpr] ALIGN/BOUNDS ISSUE #%d: fmt=%lu %lux%lu off=%lu bpr=%lu align=%lu bufLen=%lu",
+                  n, (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
+                  (unsigned long)offset, (unsigned long)bpr, (unsigned long)align, (unsigned long)buf.length);
+        }
+    }
+    if (desc.height > 1 && desc.width < 16) {
+        int n = atomic_fetch_add(&sOddH, 1);
+        if (n < 10) {
+            NSLog(@"SHIM TEX [buf_bpr] WEIRD ASPECT #%d: fmt=%lu %lux%lu off=%lu bpr=%lu bufLen=%lu",
+                  n, (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
+                  (unsigned long)offset, (unsigned long)bpr, (unsigned long)buf.length);
+        }
+    }
+    if (desc.textureType == MTLTextureType2D) {
+        desc.allowGPUOptimizedContents = NO;
+    }
+    id tex = ((id (*)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger))gBufNewTexOffsetBPR)(self, _cmd, desc, offset, bpr);
+    if (tex) atomic_fetch_add(&gBufBprOk, 1); else atomic_fetch_add(&gBufBprFail, 1);
+    ShimRecordTexMetric(desc, tex);
+    static int sBprLog;
+    if (!tex || sBprLog < 10) {
+        sBprLog++;
+        NSLog(@"SHIM TEX [buf_bpr] %@ type=%lu fmt=%lu %lux%lu offset=%lu bpr=%lu align=%lu bufLen=%lu bufMode=%lu descMode=%lu usage=0x%lx",
+              tex ? @"OK" : @"FAILED(nil)",
+              (unsigned long)desc.textureType, (unsigned long)desc.pixelFormat,
+              (unsigned long)desc.width, (unsigned long)desc.height,
+              (unsigned long)offset, (unsigned long)bpr, (unsigned long)align,
+              (unsigned long)buf.length, (unsigned long)buf.storageMode,
+              (unsigned long)desc.storageMode, (unsigned long)desc.usage);
+    }
+    return tex;
+}
+
+static IMP gRE_DrawPrim, gRE_DrawPrimInst, gRE_DrawPrimInstBase, gRE_DrawPrimIndir;
+static IMP gRE_DrawIdx, gRE_DrawIdxInst, gRE_DrawIdxInstBase, gRE_DrawIdxIndir;
+static IMP gCE_DispatchTG, gCE_DispatchThr;
+
+static void ShimRE_DrawPrim(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger s, NSUInteger c) {
+    atomic_fetch_add(&gDrawPrim, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))gRE_DrawPrim)(self, _cmd, t, s, c);
+}
+static void ShimRE_DrawPrimInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger ic) {
+    atomic_fetch_add(&gDrawPrim, 1);
+    if (ic > 1) atomic_fetch_add(&gDrawIdxInst, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))gRE_DrawPrimInst)(self, _cmd, t, s, c, ic);
+}
+static void ShimRE_DrawPrimInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger s, NSUInteger c, NSUInteger ic, NSUInteger bi) {
+    atomic_fetch_add(&gDrawPrim, 1);
+    if (ic > 1) atomic_fetch_add(&gDrawIdxInst, 1);
+    if (bi != 0) atomic_fetch_add(&gDrawIdxBaseV, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))gRE_DrawPrimInstBase)(self, _cmd, t, s, c, ic, bi);
+}
+static void ShimRE_DrawPrimIndir(id self, SEL _cmd, MTLPrimitiveType t, id<MTLBuffer> b, NSUInteger o) {
+    atomic_fetch_add(&gDrawIndir, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, id, NSUInteger))gRE_DrawPrimIndir)(self, _cmd, t, b, o);
+}
+static void ShimRE_DrawIdx(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger ic, MTLIndexType it, id<MTLBuffer> ib, NSUInteger io) {
+    atomic_fetch_add(&gDrawIdx, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger))gRE_DrawIdx)(self, _cmd, t, ic, it, ib, io);
+}
+static void ShimRE_DrawIdxInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger ic, MTLIndexType it, id<MTLBuffer> ib, NSUInteger io, NSUInteger inst) {
+    atomic_fetch_add(&gDrawIdx, 1);
+    if (inst > 1) atomic_fetch_add(&gDrawIdxInst, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger))gRE_DrawIdxInst)(self, _cmd, t, ic, it, ib, io, inst);
+}
+static void ShimRE_DrawIdxInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger ic, MTLIndexType it, id<MTLBuffer> ib, NSUInteger io, NSUInteger inst, NSInteger bv, NSUInteger bi) {
+    atomic_fetch_add(&gDrawIdx, 1);
+    if (inst > 1) atomic_fetch_add(&gDrawIdxInst, 1);
+    if (bv != 0 || bi != 0) atomic_fetch_add(&gDrawIdxBaseV, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))gRE_DrawIdxInstBase)(self, _cmd, t, ic, it, ib, io, inst, bv, bi);
+}
+static void ShimRE_DrawIdxIndir(id self, SEL _cmd, MTLPrimitiveType t, MTLIndexType it, id<MTLBuffer> ib, NSUInteger io, id<MTLBuffer> ind, NSUInteger indo) {
+    atomic_fetch_add(&gDrawIndir, 1);
+    ((void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id, NSUInteger, id, NSUInteger))gRE_DrawIdxIndir)(self, _cmd, t, it, ib, io, ind, indo);
+}
+static void ShimCE_DispatchTG(id self, SEL _cmd, MTLSize g, MTLSize t) {
+    atomic_fetch_add(&gDispatchTG, 1);
+    ((void (*)(id, SEL, MTLSize, MTLSize))gCE_DispatchTG)(self, _cmd, g, t);
+}
+static void ShimCE_DispatchThr(id self, SEL _cmd, MTLSize g, MTLSize t) {
+    atomic_fetch_add(&gDispatchThr, 1);
+    ((void (*)(id, SEL, MTLSize, MTLSize))gCE_DispatchThr)(self, _cmd, g, t);
+}
 static id ShimBufLen(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
-    return ((id (*)(id, SEL, NSUInteger, NSUInteger))gBufLen)(self, _cmd, len, ShimFixOptions(opts, "newBufferWithLength"));
+    id b = ((id (*)(id, SEL, NSUInteger, NSUInteger))gBufLen)(self, _cmd, len, ShimFixOptions(opts, "newBufferWithLength"));
+    if (b) atomic_fetch_add(&gBufOk, 1); else atomic_fetch_add(&gBufFail, 1);
+    return b;
 }
 static id ShimBufBytes(id self, SEL _cmd, const void *p, NSUInteger len, NSUInteger opts) {
-    return ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))gBufBytes)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytes"));
+    id b = ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))gBufBytes)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytes"));
+    if (b) atomic_fetch_add(&gBufOk, 1); else atomic_fetch_add(&gBufFail, 1);
+    return b;
 }
 static id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
-    return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
+    id b = ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
+    if (b) atomic_fetch_add(&gBufOk, 1); else atomic_fetch_add(&gBufFail, 1);
+    return b;
 }
 static MTLSizeAndAlign ShimHeapBufSizeAlign(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
     return ((MTLSizeAndAlign (*)(id, SEL, NSUInteger, NSUInteger))gHeapBufSizeAlign)(
@@ -606,11 +1135,60 @@ static IMP Swap(Class c, SEL s, IMP imp) {
     return m ? method_setImplementation(m, imp) : NULL;
 }
 
+static BOOL ShimMFXSupportsDevice(id self, SEL _cmd, id device) {
+    return NO;
+}
+
 __attribute__((constructor)) static void ShimAbsorbInit(void) {
+    // Disable MetalFX Temporal/Spatial upscaler so Stray uses native BuiltIn AA instead of
+    // MTLFXTemporalScaler (which cost 70-150 ms/frame and caused black disocclusion boxes on birds/cat ears).
+    for (NSString *mfxClsName in @[@"MTLFXTemporalScalerDescriptor", @"MTLFXSpatialScalerDescriptor"]) {
+        Class mc = NSClassFromString(mfxClsName);
+        if (mc) {
+            Class meta = object_getClass(mc);
+            Method m = class_getClassMethod(mc, @selector(supportsDevice:));
+            if (m) {
+                method_setImplementation(m, (IMP)ShimMFXSupportsDevice);
+            } else {
+                class_addMethod(meta, @selector(supportsDevice:), (IMP)ShimMFXSupportsDevice, "B@:@");
+            }
+            NSLog(@"SHIM disabled %@.supportsDevice: -> NO (using native BuiltIn AA)", mfxClsName);
+        }
+    }
     if ([NSBundle.mainBundle.infoDictionary[@"SHIMNoEarlyMetal"] boolValue]) { NSLog(@"SHIM early Metal setup skipped"); return; }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     Class dc = object_getClass(device);
     ShimAbsorbMissing(dc);
+    // Under MTL_DEBUG_LAYER=1, MTLDebugDevice wraps the underlying AGX device (e.g. AGXG18PDevice).
+    // Hook BOTH classes so Mac-only selectors like isDepth24Stencil8PixelFormatSupported never throw!
+    NSMutableArray<Class> *devClasses = [NSMutableArray arrayWithObject:dc];
+    Class dbgCls = NSClassFromString(@"MTLDebugDevice");
+    if (dbgCls && dbgCls != dc) [devClasses addObject:dbgCls];
+    Class agxCls = NSClassFromString(@"AGXG18PDevice");
+    if (agxCls && ![devClasses containsObject:agxCls]) [devClasses addObject:agxCls];
+    SEL baseSel = @selector(baseObject);
+    if ([device respondsToSelector:baseSel]) {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id baseObj = [device performSelector:baseSel];
+        #pragma clang diagnostic pop
+        Class baseCls = baseObj ? object_getClass(baseObj) : nil;
+        if (baseCls && ![devClasses containsObject:baseCls]) [devClasses addObject:baseCls];
+    }
+    for (Class c in devClasses) {
+        class_addMethod(c, @selector(isDepth24Stencil8PixelFormatSupported), (IMP)ShimIsDepth24Stencil8Supported, "B@:");
+        class_addMethod(c, @selector(isLowPower), (IMP)ShimIsLowPower, "B@:");
+        class_addMethod(c, @selector(isHeadless), (IMP)ShimIsHeadless, "B@:");
+        class_addMethod(c, @selector(isRemovable), (IMP)ShimIsRemovable, "B@:");
+        class_addMethod(c, @selector(hasUnifiedMemory), (IMP)ShimHasUnifiedMemory, "B@:");
+        class_addMethod(c, @selector(recommendedMaxWorkingSetSize), (IMP)ShimRecMaxWorkingSet, "Q@:");
+    }
+    NSLog(@"SHIM MTLDevice caps: name=%@ devClasses=%@ argBufTier=%lu rwTexTier=%lu maxTGMem=%lu recMaxMB=%llu",
+          device.name, devClasses,
+          (unsigned long)device.argumentBuffersSupport,
+          (unsigned long)device.readWriteTextureSupport,
+          (unsigned long)device.maxThreadgroupMemoryLength,
+          ShimRecMaxWorkingSet(device, @selector(recommendedMaxWorkingSetSize)) / (1024ULL * 1024ULL));
     ShimAbsorbMissing(CAMetalLayer.class);
     if (gMacRoot) {
         method_setImplementation(class_getInstanceMethod(dc, @selector(newDefaultLibrary)), (IMP)ShimNewDefaultLibrary);
@@ -620,7 +1198,8 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     id<MTLLibrary> probe = [device newLibraryWithSource:@"kernel void k(){}" options:nil error:nil];
     Method nf = class_getInstanceMethod(object_getClass(probe), @selector(newFunctionWithName:));
     if (nf) gNewFunction = method_setImplementation(nf, (IMP)ShimNewFunctionWithName);
-    gSupportsFamily = method_setImplementation(class_getInstanceMethod(dc, @selector(supportsFamily:)), (IMP)ShimSupportsFamily);
+    gSupportsFamily = Swap(dc, @selector(supportsFamily:), (IMP)ShimSupportsFamily);
+    gSupportsFeatureSet = Swap(dc, @selector(supportsFeatureSet:), (IMP)ShimSupportsFeatureSet);
     gLibFile = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithFile:error:)), (IMP)ShimLibFile);
     gLibSource = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithSource:options:error:)), (IMP)ShimLibSource);
     if (@available(iOS 26.0, *)) {
@@ -690,6 +1269,7 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
         Class bufCls = object_getClass(probeBuf);
         ShimAbsorbMissing(bufCls);
         class_replaceMethod(bufCls, @selector(didModifyRange:), (IMP)ShimBufDidModifyRange, "v@:{_NSRange=QQ}");
+        gBufNewTexOffsetBPR = Swap(bufCls, @selector(newTextureWithDescriptor:offset:bytesPerRow:), (IMP)ShimNewTexOffsetBPR);
         Class bufSuper = class_getSuperclass(bufCls);
         if (bufSuper) {
             class_replaceMethod(bufSuper, @selector(didModifyRange:), (IMP)ShimBufDidModifyRange, "v@:{_NSRange=QQ}");
@@ -697,7 +1277,58 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     }
 
     id<MTLCommandQueue> probeQueue = [device newCommandQueue];
+    gShotQueue = probeQueue;
     id<MTLCommandBuffer> probeCB = [probeQueue commandBuffer];
+    gAppLaunchTime = CFAbsoluteTimeGetCurrent();
+    NSString *infoCap = [NSBundle.mainBundle.infoDictionary[@"SHIMCaptureFrames"] boolValue] ? @"1" : nil;
+    // Log any GPU command buffer error immediately only when diagnostics/capture are enabled.
+    if (probeCB && infoCap) {
+        Class cbCls = object_getClass(probeCB);
+        static IMP gOrigCommit;
+        static atomic_int gCBErrLog;
+        IMP shimCommit = imp_implementationWithBlock(^(id selfCB) {
+            [(id<MTLCommandBuffer>)selfCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status == MTLCommandBufferStatusError || done.error) {
+                    int n = atomic_fetch_add(&gCBErrLog, 1);
+                    if (n < 30) {
+                        NSLog(@"SHIM GPU CB ERROR #%d status=%lu err=%@", n, (unsigned long)done.status, done.error);
+                    }
+                }
+            }];
+            ((void (*)(id, SEL))gOrigCommit)(selfCB, @selector(commit));
+        });
+        gOrigCommit = Swap(cbCls, @selector(commit), shimCommit);
+        Class superCB = class_getSuperclass(cbCls);
+        if (!gOrigCommit && superCB) gOrigCommit = Swap(superCB, @selector(commit), shimCommit);
+        NSLog(@"SHIM GPU CB error monitor installed on %@ (orig=%p)", NSStringFromClass(cbCls), gOrigCommit);
+    }
+    if ([NSBundle.mainBundle.infoDictionary[@"SHIMCaptureFrames"] boolValue]) {
+        gSetFBOnly = Swap(CAMetalLayer.class, @selector(setFramebufferOnly:), (IMP)ShimSetFBOnly);
+        if (probeCB) {
+            Class cur = object_getClass(probeCB);
+            while (cur && cur != NSObject.class) {
+                if (!gPresentDrawable) gPresentDrawable = Swap(cur, @selector(presentDrawable:), (IMP)ShimPresentDrawable);
+                if (!gPresentDrawableAtTime) gPresentDrawableAtTime = Swap(cur, @selector(presentDrawable:atTime:), (IMP)ShimPresentDrawableAtTime);
+                if (!gPresentDrawableMinDur) gPresentDrawableMinDur = Swap(cur, @selector(presentDrawable:afterMinimumDuration:), (IMP)ShimPresentDrawableMinDur);
+                cur = class_getSuperclass(cur);
+            }
+        }
+        Class dCls = NSClassFromString(@"CAMetalDrawable");
+        if (dCls) {
+            gDrawablePresent = Swap(dCls, @selector(present), (IMP)ShimDrawablePresent);
+            gDrawablePresentAtTime = Swap(dCls, @selector(presentAtTime:), (IMP)ShimDrawablePresentAtTime);
+            gDrawablePresentMinDur = Swap(dCls, @selector(presentAfterMinimumDuration:), (IMP)ShimDrawablePresentMinDur);
+        }
+        NSLog(@"SHIM PRESENT hooks: cb=(%p,%p,%p) drawable=(%p,%p,%p)",
+              gPresentDrawable, gPresentDrawableAtTime, gPresentDrawableMinDur,
+              gDrawablePresent, gDrawablePresentAtTime, gDrawablePresentMinDur);
+    }
+    for (NSNumber *t in @[@20.0, @45.0, @64.0]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            char tag[16]; snprintf(tag, sizeof tag, "t=%.0fs", t.doubleValue);
+            ShimDumpTexMetrics(tag);
+        });
+    }
     id<MTLBlitCommandEncoder> probeBlit = [probeCB blitCommandEncoder];
     if (probeBlit) {
         Class blitCls = object_getClass(probeBlit);
@@ -705,6 +1336,37 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
         class_replaceMethod(blitCls, @selector(synchronizeResource:), (IMP)ShimBlitSyncResource, "v@:@");
         class_replaceMethod(blitCls, @selector(synchronizeTexture:slice:level:), (IMP)ShimBlitSyncTexture, "v@:@QQ");
         [probeBlit endEncoding];
+    }
+    if (infoCap) {
+        id<MTLComputeCommandEncoder> probeCE = [probeCB computeCommandEncoder];
+        if (probeCE) {
+            Class ceCls = object_getClass(probeCE);
+            gCE_DispatchTG = Swap(ceCls, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (IMP)ShimCE_DispatchTG);
+            gCE_DispatchThr = Swap(ceCls, @selector(dispatchThreads:threadsPerThreadgroup:), (IMP)ShimCE_DispatchThr);
+            [probeCE endEncoding];
+        }
+        MTLRenderPassDescriptor *probeRPD = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (probeTex) {
+            probeRPD.colorAttachments[0].texture = probeTex;
+            probeRPD.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            probeRPD.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+            id<MTLRenderCommandEncoder> probeRE = [probeCB renderCommandEncoderWithDescriptor:probeRPD];
+            if (probeRE) {
+                Class reCls = object_getClass(probeRE);
+                gRE_DrawPrim = Swap(reCls, @selector(drawPrimitives:vertexStart:vertexCount:), (IMP)ShimRE_DrawPrim);
+                gRE_DrawPrimInst = Swap(reCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)ShimRE_DrawPrimInst);
+                gRE_DrawPrimInstBase = Swap(reCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), (IMP)ShimRE_DrawPrimInstBase);
+                gRE_DrawPrimIndir = Swap(reCls, @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:), (IMP)ShimRE_DrawPrimIndir);
+                gRE_DrawIdx = Swap(reCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)ShimRE_DrawIdx);
+                gRE_DrawIdxInst = Swap(reCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:), (IMP)ShimRE_DrawIdxInst);
+                gRE_DrawIdxInstBase = Swap(reCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), (IMP)ShimRE_DrawIdxInstBase);
+                gRE_DrawIdxIndir = Swap(reCls, @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:), (IMP)ShimRE_DrawIdxIndir);
+                [probeRE endEncoding];
+                NSLog(@"SHIM DRAW hooks: re=%@ ce=%@ idx=%p inst=%p baseV=%p indir=%p tg=%p",
+                      NSStringFromClass(reCls), probeCE ? NSStringFromClass(object_getClass(probeCE)) : @"nil",
+                      gRE_DrawIdx, gRE_DrawIdxInst, gRE_DrawIdxInstBase, gRE_DrawIdxIndir, gCE_DispatchTG);
+            }
+        }
     }
 
     NSLog(@"SHIM Metal storage hooks installed: texDesc=%@ (setMode=%p setOpts=%p val=%p) heapDesc=%@ (setMode=%p setOpts=%p)",
@@ -716,6 +1378,16 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     gLibURL = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithURL:error:)), (IMP)ShimLibURL);
     gFnConst = method_setImplementation(class_getInstanceMethod(lc, @selector(newFunctionWithName:constantValues:error:)), (IMP)ShimFnConst);
     gFnDesc = method_setImplementation(class_getInstanceMethod(lc, @selector(newFunctionWithDescriptor:error:)), (IMP)ShimFnDesc);
+    gNewRPS = Swap(dc, @selector(newRenderPipelineStateWithDescriptor:error:), (IMP)ShimNewRPS);
+    gNewRPSOpts = Swap(dc, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:), (IMP)ShimNewRPSOpts);
+    gNewRPSCB = Swap(dc, @selector(newRenderPipelineStateWithDescriptor:completionHandler:), (IMP)ShimNewRPSCB);
+    gNewRPSOptsCB = Swap(dc, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:), (IMP)ShimNewRPSOptsCB);
+    gNewCPS = Swap(dc, @selector(newComputePipelineStateWithFunction:error:), (IMP)ShimNewCPS);
+    gNewCPSOpts = Swap(dc, @selector(newComputePipelineStateWithFunction:options:reflection:error:), (IMP)ShimNewCPSOpts);
+    gNewCPSCB = Swap(dc, @selector(newComputePipelineStateWithFunction:completionHandler:), (IMP)ShimNewCPSCB);
+    gNewCPSOptsCB = Swap(dc, @selector(newComputePipelineStateWithFunction:options:completionHandler:), (IMP)ShimNewCPSOptsCB);
+    gNewCPSDesc = Swap(dc, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:), (IMP)ShimNewCPSDesc);
+    gNewCPSDescCB = Swap(dc, @selector(newComputePipelineStateWithDescriptor:options:completionHandler:), (IMP)ShimNewCPSDescCB);
 }
 
 // MARK: reported RAM for NSProcessInfo (sysctl side is in libSystem.m)

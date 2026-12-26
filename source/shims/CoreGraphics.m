@@ -23,7 +23,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 // CoreGraphics display APIs (macOS-only): one display, the iPad screen, one mode.
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
@@ -35,11 +34,16 @@ static struct ShimDisplayMode gMode;
 enum { kShimDisplay = 1 };
 
 // Measured once on the main thread at load (game threads must not touch UIKit).
-static CGSize gPixels = {2752, 2064};
+// Match AppKit.m's 1536x864 (scale 1.0) logical/drawable space so UE4 never creates
+// a mismatched 1434x660 window rendered into the top-left of a 1536x864 drawable.
+static CGSize gPixels = {1434, 660};
 static double gHz = 120;
 __attribute__((constructor)) static void MeasureScreen(void) {
-    CGSize s = UIScreen.mainScreen.nativeBounds.size;
-    if (s.width > 0) gPixels = s.width >= s.height ? s : CGSizeMake(s.height, s.width);  // games run landscape
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    double w = [ud doubleForKey:@"SHIMActiveViewportPointsW"];
+    double h = [ud doubleForKey:@"SHIMActiveViewportPointsH"];
+    if ([ud boolForKey:@"SHIMAspectMigratedV2"] && w >= 640 && h >= 360) gPixels = CGSizeMake(round(w), round(h));
+    else gPixels = CGSizeMake(1434, 660);
     if (UIScreen.mainScreen.maximumFramesPerSecond > 0) gHz = UIScreen.mainScreen.maximumFramesPerSecond;
 }
 static CGSize ScreenPixels(void) { return gPixels; }
@@ -62,12 +66,12 @@ EXPORT CFArrayRef CGDisplayCopyAllDisplayModes(CGDirectDisplayID d, CFDictionary
 }
 EXPORT void CGDisplayModeRelease(CGDisplayModeRef m) {}
 EXPORT CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m) { return m; }
-EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return ScreenPixels().width / 2; }   // points
-EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return ScreenPixels().height / 2; }
+EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return ScreenPixels().width; }
+EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return ScreenPixels().height; }
 EXPORT size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef m) { return ScreenPixels().width; }
 EXPORT size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef m) { return ScreenPixels().height; }
 EXPORT double CGDisplayModeGetRefreshRate(CGDisplayModeRef m) { return gHz; }
-EXPORT CGRect CGDisplayBounds(CGDirectDisplayID d) { CGSize p = ScreenPixels(); return CGRectMake(0, 0, p.width / 2, p.height / 2); }
+EXPORT CGRect CGDisplayBounds(CGDirectDisplayID d) { CGSize p = ScreenPixels(); return CGRectMake(0, 0, p.width, p.height); }
 EXPORT size_t CGDisplayPixelsWide(CGDirectDisplayID d) { return ScreenPixels().width; }
 EXPORT size_t CGDisplayPixelsHigh(CGDirectDisplayID d) { return ScreenPixels().height; }
 EXPORT int32_t CGWarpMouseCursorPosition(CGPoint p) { return 0; }

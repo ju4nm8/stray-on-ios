@@ -1,12 +1,8 @@
 # Stray en iOS — Investigación de Compatibilidad Técnica
 
-> [!CAUTION]
-> **ESTADO HONESTO DEL PROYECTO (NOVIEMBRE 2026):**
-> **Stray NO ha sido portado con éxito a iOS todavía. NO es completamente jugable.**
-> 
-> Aunque hemos conseguido la ejecución nativa del binario macOS ARM64 original sin recompilar en un iPhone 17 Pro Max físico, con inicialización completa de Metal SM5 Desktop RHI y renderizado del escenario 3D a 25–33 FPS, la salida visual es incompleta: el gato protagonista solo se dibuja como una silueta negra, falta el pelaje procedural, las texturas se mantienen en baja resolución y el fondo 3D del menú aparece en negro.
-> 
-> Este repositorio documenta la investigación técnica e ingeniería inversa en curso. No se distribuyen binarios propietarios ni assets con derechos de autor.
+> **Estado actual del proyecto (diciembre de 2026):** Stray es prácticamente jugable en un iPhone físico. El ejecutable macOS ARM64 corre durante el juego con el gato y su pelaje, vegetación, iluminación, agua, audio, partidas guardadas y controles táctiles. El rendimiento y la calidad visual cambian según la escena. Consulta el [estado del proyecto](PROJECT_STATUS.md) y el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md).
+
+Este repositorio documenta un port experimental de compatibilidad. No distribuye ejecutables del juego ni assets propietarios.
 
 [In English](README.md) · [Estado del Proyecto](PROJECT_STATUS.md) · [Hoja de Ruta](ROADMAP.md) · [Ayuda Técnica y Reddit](community/REDDIT_TECHNICAL_HELP.md) · [Arquitectura](docs/ARCHITECTURE.md)
 
@@ -49,27 +45,21 @@ flowchart TD
 
 ---
 
-## 2. Estado Actual de la Ingeniería (Tests 1 a 41)
+## 2. Estado Actual de la Ingeniería (Tests 43 a 70)
 
-### Lo que Funciona (Verificado en iPhone 17 Pro Max Físico)
-- **Conversión de Mach-O y Firma:** Cabeceras adaptadas a plataforma iOS (`minos 17.0`, `sdk 27.1`) mediante `vtool`; firmado con perfil Apple Developer Personal Team e instalado mediante `devicectl` (Código de Salida 0).
-- **Bypass de Sensibilidad a Mayúsculas:** El diálogo bloqueante (*Unreal Engine does not support running from case-sensitive file systems*) se elude mediante un hook en `NSURL` que retorna `NO` para `NSURLVolumeSupportsCaseSensitiveNamesKey`.
-- **Internacionalización ICU:** Error fatal de recursos ICU resuelto extrayendo 3.463 archivos ICU (22 MB) de `pakchunk0-MacNoEditor.pak` y redirigiéndolos mediante shim VFS.
-- **Identificación de Hardware y GPU:** Sysctl interceptado (`Mac16,12` / `arm64`) y registro sintético en `IOKit` con `Apple A19 Pro GPU` (`vendorId=0x106b`, `plugin=AGXMetalG18P`), eliminando totalmente los cuelgues SIGSEGV de inicio.
-- **Inicialización de Metal SM5 RHI:** Desktop Shader Model 5 Metal RHI (`SF_METAL_SM5`) completamente operativo: `GDynamicRHI = 0x12298af00`, `GIsRHIInitialized = 1`, `GIsMetalInitialized = 1`.
-- **Modos de Almacenamiento Metal y Texture Views:** `MTLStorageModeManaged` se traduce a `MTLStorageModeShared`. Interposición en `-[MTLTexture newTextureViewWithPixelFormat:]` evita cuelgues al crear vistas depth (`260 -> 252`) y stencil (`260 -> 261`).
-- **Renderizado de Geometría 3D:** El escenario del nivel (túneles, tuberías metálicas, válvulas circulares y conductos) se renderiza en pantalla en tiempo real.
-- **Tasa de Cuadros y Estabilidad:** **25–33 FPS sostenidos** en el nivel 3D; 60 FPS en menús Slate UI. Consumo de 2.65 GB RAM sin alertas de presión térmica o de memoria.
-- **Controles e Input:** Superposición táctil virtual funcional. Controladores DualShock 4 conectados ocultan automáticamente la interfaz táctil y asumen el control.
+### Funciona en las pruebas recientes en dispositivo
+- El ejecutable macOS ARM64 original corre durante el juego con el renderizador Metal SM5 de Unreal Engine.
+- Se renderizan el gato animado, GFur, vegetación, agua, iluminación y sombras.
+- Funcionan los controles táctiles y los mandos físicos. El HUD ofrece cuatro temas, sensibilidad y opacidad ajustables, modo de pantalla completa y etiquetas opcionales.
+- La build local incluye shims de compatibilidad para audio y datos persistentes de partidas/configuración.
+- La configuración probada de TAA elimina los pequeños bloques negros anteriores. Los contadores monitorizados de Metal marcaron cero fallos en las pruebas 56–69.
 
-### Lo que NO Funciona (Bloqueadores Activos)
-- **Sombreado del Gato Protagonista:** La malla del gato se rasteriza físicamente y ocluye las tuberías/válvulas del fondo, pero aparece como una **silueta negra**. Causas raíz aisladas:
-  1. El material utiliza `MSM_SubsurfaceProfile` (`/Game/Character/Cat/Material/SSS_profil_cat`), que requiere un pase de post-procesado de desenfoque bilateral en espacio de pantalla (`FPostProcessSubsurface`) que falla en iOS Metal.
-  2. Mallas esqueléticas móviles dinámicas en niveles con iluminación estática horneada dependen del muestreo de Volumetric Lightmap (VLM), el cual evalúa a 0.0 lúmenes en túneles interiores oscuros.
-- **Pelaje Procedural (GFur PRO):** El plugin GFur oculta la malla base (`bHideSkin=1`, `bVisible=0`) esperando dibujar capas de pelo con compute shaders. En iOS Metal, estos shaders no se ejecutan.
-- **Fondo 3D del Menú Principal:** La pantalla de título muestra fondo negro; solo los widgets táctiles Slate/UMG se dibujan.
-- **Streaming de Texturas de Escritorio:** Las texturas utilizan compresión BC1–BC7 de escritorio. El streaming de mips desde `.ubulk` requiere ajuste de memoria.
-- **Orientación de Cámara:** La orientación horizontal y el giro de cámara táctil requieren ajuste fino adicional.
+### Aspectos por pulir
+- El rendimiento depende de la escena: las pruebas recientes del patio denso midieron aproximadamente 16–27 FPS; vistas más ligeras alcanzaron 50–60 FPS.
+- Aún aparecen ocasionalmente indicadores `(B)` flotantes y diferencias visuales.
+- Se ejecuta el binario macOS original mediante una capa de compatibilidad específica del dispositivo; no es una recompilación nativa para iOS.
+
+Consulta el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md) para ver los cambios de las pruebas 43–70 y los problemas restantes.
 
 ---
 
@@ -81,11 +71,11 @@ flowchart TD
 | **Etapa 2** | **Inicialización de Unreal Engine** | **SUPERADA** | `FEngineLoop::AppInit` completado; tablas ICU cargadas. |
 | **Etapa 3** | **Inicialización de Metal y RHI** | **SUPERADA** | `GDynamicRHI` vivo; `SF_METAL_SM5` activo. |
 | **Etapa 4** | **Primera Salida Visual en Pantalla** | **SUPERADA** | Presentación 16:9 centrada en `CAMetalLayer` a 60 FPS. |
-| **Etapa 5** | **Geometría del Escenario y Personaje** | **EN PROGRESO** | Escenario 3D a 25-33 FPS. Silueta del gato presente; sombreado incompleto. |
-| **Etapa 6** | **Materiales, Texturas e Iluminación** | **EN PROGRESO** | Bloqueado por `MSM_SubsurfaceProfile` e iluminación VLM. |
-| **Etapa 7** | **Recuperación del Pipeline de Audio** | **EN PROGRESO** | Hilo de audio activo; streaming Wwise pendiente de validación. |
-| **Etapa 8** | **Controles de Entrada y Jugabilidad** | **EN PROGRESO** | Superposición táctil y DualShock 4 operativos. |
-| **Etapa 9** | **Rendimiento, Térmica y Estabilidad** | **EN PROGRESO** | 25-33 FPS, 2.65 GB RAM, estado térmico nominal. |
+| **Etapa 5** | **Geometría del Escenario y Personaje** | **JUGABLE** | El gato, el pelaje, la vegetación y el escenario se renderizan durante el juego. |
+| **Etapa 6** | **Materiales, Texturas e Iluminación** | **FUNCIONA, AJUSTADO** | Mejoraron la iluminación y los artefactos temporales; quedan diferencias según la escena. |
+| **Etapa 7** | **Pipeline de Audio** | **FUNCIONA** | La build probada incluye shims de compatibilidad CoreAudio y AudioToolbox. |
+| **Etapa 8** | **Controles y Jugabilidad** | **JUGABLE** | Funcionan los controles táctiles y mandos físicos; las opciones del HUD persisten. |
+| **Etapa 9** | **Rendimiento y Térmica** | **EN PROGRESO** | Aproximadamente 16–27 FPS en el patio denso y 50–60 FPS en vistas más ligeras. |
 
 ---
 

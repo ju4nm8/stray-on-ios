@@ -1,5 +1,7 @@
 # Stray iOS — Development Roadmap
 
+> **Current state (2026-12-26):** The port is practically playable on physical iPhone hardware. Tests 43–70 restored the cat and fur, foliage, water, tuned the fullscreen renderer, and added audio and HUD improvements. Remaining work focuses on scene-specific performance, visual polish, interaction prompts, and longer play sessions. See [the latest device report](docs/PLAYABLE_BUILD_STATUS.md).
+
 This roadmap defines the structured implementation stages for running the original macOS (Apple Silicon, ARM64) version of **Stray** on iOS (specifically targeting the iPhone 17 Pro Max, iOS 27.x) using compatibility shims.
 
 The project operates under a strict, evidence-based engineering methodology: **no stage is marked as complete without reproducible, verified logs or artifacts from the physical target device.**
@@ -13,10 +15,10 @@ flowchart TD
     S1["Stage 1: Process Stability & Launch<br/>(COMPLETED)"] --> S2["Stage 2: Unreal Engine Initialization<br/>(COMPLETED)"]
     S2 --> S3["Stage 3: Metal & RHI Initialization<br/>(COMPLETED)"]
     S3 --> S4["Stage 4: First Screen Rendering<br/>(COMPLETED)"]
-    S4 --> S5["Stage 5: Scene Geometry & Character Representation<br/>(IN PROGRESS)"]
-    S5 --> S6["Stage 6: Materials, Textures & Lighting<br/>(IN PROGRESS - ACTIVE BLOCKER)"]
-    S6 --> S7["Stage 7: Audio Pipeline Recovery<br/>(IN PROGRESS)"]
-    S7 --> S8["Stage 8: Input Controls & Gameplay Handling<br/>(IN PROGRESS)"]
+    S4 --> S5["Stage 5: Scene Geometry & Character Representation<br/>(PLAYABLE)"]
+    S5 --> S6["Stage 6: Materials, Textures & Lighting<br/>(WORKING, TUNED)"]
+    S6 --> S7["Stage 7: Audio Pipeline<br/>(WORKING)"]
+    S7 --> S8["Stage 8: Input Controls & Gameplay Handling<br/>(PLAYABLE)"]
     S8 --> S9["Stage 9: Performance, Thermals & Long-Session Stability<br/>(IN PROGRESS)"]
     
     style S1 fill:#90EE90,stroke:#333,stroke-width:2px
@@ -78,44 +80,44 @@ flowchart TD
 
 ### Stage 5: Scene Geometry & Character Representation
 * **Goal:** Correctly render 3D world geometry, level static meshes, dynamic skeletal meshes, and the player character.
-* **Current Status:** **IN PROGRESS**
+* **Current Status:** **PLAYABLE**
 * **Verification Criteria:**
   - [x] 3D world geometry (tunnel walls, steel pipes, circular valves, ductwork) renders in real-time.
   - [x] Cat protagonist skeletal mesh is rasterized (confirmed by pixel forensics occluding background geometry).
   - [x] Binary code cave probe refutes bone limit check failure (section bone count = 14 vs 256 limit).
-  - [ ] **Active Blocker:** Cat protagonist renders as a pitch-black silhouette.
-  - [ ] **Active Blocker:** Procedural fur shells (GFur PRO) do not render.
-  - [ ] **Active Blocker:** 3D main menu background renders black.
+  - [x] Cat protagonist and GFur fur render in the current device build.
+  - [x] Foliage and additional world detail render after the Metal capability fix.
+  - [ ] Remaining: occasional floating interaction prompts and scene-specific visual differences.
 
-### Stage 6: Materials, Textures & Lighting (ACTIVE FOCUS)
+### Stage 6: Materials, Textures & Lighting
 * **Goal:** Render authentic materials, PBR lighting, dynamic shadows, and high-resolution texture streaming.
-* **Current Status:** **IN PROGRESS (Active Blocker)**
+* **Current Status:** **WORKING, TUNED; VISUAL POLISH REMAINS**
 * **Verification Criteria:**
-  - [ ] Subsurface scattering post-process pass (`FPostProcessSubsurface`) evaluated or bypassed cleanly via `r.SubsurfaceScattering=0`.
-  - [ ] Volumetric Lightmap (VLM) indirect diffuse sampling active for dynamic skeletal actors.
-  - [ ] Texture streaming loads desktop BC1–BC7 mips from `pakchunk0_s1-MacNoEditor.pak` without blurriness.
-  - [ ] Dynamic directional and spot lighting passes evaluate without clipping or overexposure.
+  - [x] Cat and fur render in the current device build.
+  - [x] Foliage, water, shadows, and title-screen volumetric lighting render with tuned settings.
+  - [x] Temporal history changes remove the black blocks observed in earlier tests.
+  - [ ] Continue scene-by-scene material and texture quality review.
 
 ### Stage 7: Audio Pipeline Recovery
 * **Goal:** Re-establish spatial audio, ambient sound effects, and Wwise soundbank playback.
-* **Current Status:** **IN PROGRESS**
+* **Current Status:** **WORKING**
 * **Verification Criteria:**
-  - [x] Audio mixer thread initialized.
-  - [ ] Wwise soundbanks stream and trigger without starvation.
+  - [x] CoreAudio and AudioToolbox compatibility shims included in the tested build.
+  - [x] Audio works in the local device build.
 
 ### Stage 8: Input Controls & Gameplay Handling
 * **Goal:** Full game controllability via touch gestures, virtual buttons, and external controllers.
-* **Current Status:** **IN PROGRESS**
+* **Current Status:** **PLAYABLE**
 * **Verification Criteria:**
   - [x] On-screen virtual gamepad overlay responsive to touch events.
   - [x] Physical DualShock 4 controller auto-detected; hides touch HUD and drives movement.
-  - [ ] Camera look and orbit rotation mapped to landscape touch gestures.
+  - [x] Camera look sensitivity and HUD opacity are adjustable.
+  - [x] Four HUD themes and optional button labels persist across launches.
 
 ### Stage 9: Performance, Thermals & Long-Session Stability
 * **Goal:** Sustain 30+ FPS over 15+ minute gameplay sessions without thermal throttling or memory exhaustion.
 * **Current Status:** **IN PROGRESS**
 * **Verification Criteria:**
-  - [x] Sustained 25–33 FPS on Apple A19 Pro GPU during 60-second test window.
-  - [x] Memory usage scales safely to 2.65 GB RAM without memory warnings.
-  - [x] Thermal state remains nominal under watchdog execution.
-  - [ ] Validate long-running session (> 5 minutes) once physical testing resumes.
+  - [x] Recent dense courtyard runs measured roughly 16–27 FPS; lighter views reached around 50–60 FPS.
+  - [x] Metal resource and shader counters reported zero failures during tests 56–69.
+  - [ ] Improve dense-scene performance and expand long-session validation.

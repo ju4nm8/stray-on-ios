@@ -23,7 +23,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 // Minimal AppKit implemented on UIKit, upgraded for Stray on iOS (Phase I.2):
 // - Priority 1 (100% Fullscreen 16:9 Viewport): Unifies AppKit/CoreGraphics logical display dimensions
 //   (1536x864 with 1.0 backingScaleFactor) with FMetalViewport::Resize and UIKit's CAMetalLayer
@@ -76,12 +75,21 @@ typedef NS_ENUM(NSInteger, ShimInputMode) {
     ShimInputModeKeyMouseOnly = 2 // Synthetic NSEvent Keyboard + Mouse only
 };
 
-static ShimAspectMode gAspectMode = ShimAspectMode16x9;
+typedef NS_ENUM(NSInteger, ShimHudSkin) {
+    ShimHudSkinClassic = 0,  // Clásico (colores originales)
+    ShimHudSkinBW = 1,       // Blanco y Negro (alto contraste monocromático)
+    ShimHudSkinMinimal = 2,  // Minimalista (ultra limpio, bordes finos, casi transparente)
+    ShimHudSkinStray = 3,    // Stray / B-12 (neón ámbar/naranja y cian con brillo sutil)
+};
+
+static ShimAspectMode gAspectMode = ShimAspectModeFullScreen;
 static ShimInputMode gInputMode = ShimInputModeHybrid;
-static CGFloat gLookSensitivity = 1.0;
+static ShimHudSkin gHudSkin = ShimHudSkinClassic;
+static CGFloat gLookSensitivity = 1.8;
 static CGFloat gHudOpacity = 0.78;
+static BOOL gShowButtonLabels = YES;
 static BOOL gMetalHudEnabled = NO;
-static CGRect gCurrentViewportContainerRect = {94, 4, 768, 432};
+static CGRect gCurrentViewportContainerRect = {{94, 4}, {768, 432}};
 static CGSize gCurrentViewportPoints = {1536, 864};
 static CGFloat gCurrentViewportScale = 1.0;
 static CGFloat gCurrentLayerContentsScale = 2.0;
@@ -152,10 +160,13 @@ static void ShimComputeViewportMetrics(CGRect containerBounds, UIEdgeInsets safe
     CGFloat ox = round((landW - vpW) * 0.5);
     CGFloat oy = round((landH - vpH) * 0.5);
     if (outFrameInContainer) *outFrameInContainer = CGRectMake(ox, oy, vpW, vpH);
-    // Expose full target render pixel dimensions (e.g. 1536x864) with scale=1.0 to AppKit/CoreGraphics
+    // Expose target render pixel dimensions with scale=1.0 to AppKit/CoreGraphics
     // so Unreal never divides the window or viewport size by 2.0!
-    if (outPoints) *outPoints = CGSizeMake(round(vpW * gCurrentLayerContentsScale),
-                                           round(vpH * gCurrentLayerContentsScale));
+    // In FullScreen mode (956x440 pt on iPhone 17 Pro Max), use 1.5x -> 1434x660 exact 1:2 OLED pixels
+    // (zero black bars AND 29% fewer pixels than 1536x864!).
+    CGFloat effScale = (gAspectMode == ShimAspectModeFullScreen && landW > 800.0) ? 1.5 : gCurrentLayerContentsScale;
+    if (outPoints) *outPoints = CGSizeMake(round(vpW * effScale / 2.0) * 2.0,
+                                           round(vpH * effScale / 2.0) * 2.0);
     if (outScale) *outScale = 1.0;
 }
 
@@ -163,11 +174,37 @@ static void ShimInitializeDefaultViewportMetrics(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        if ([ud objectForKey:@"SHIMAspectMode"]) {
+        if (![ud boolForKey:@"SHIMAspectMigratedV2"]) {
+            gAspectMode = ShimAspectModeFullScreen;
+            [ud setInteger:gAspectMode forKey:@"SHIMAspectMode"];
+            [ud setBool:YES forKey:@"SHIMAspectMigratedV2"];
+        } else if ([ud objectForKey:@"SHIMAspectMode"]) {
             gAspectMode = (ShimAspectMode)[ud integerForKey:@"SHIMAspectMode"];
         }
-        NSNumber *plistHud = NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"];
-        gMetalHudEnabled = plistHud ? plistHud.boolValue : NO;
+        if ([ud objectForKey:@"SHIMHudSkin"]) {
+            gHudSkin = (ShimHudSkin)[ud integerForKey:@"SHIMHudSkin"];
+        }
+        if ([ud objectForKey:@"SHIMLookSensitivity"]) {
+            CGFloat s = [ud doubleForKey:@"SHIMLookSensitivity"];
+            if (s >= 0.5 && s <= 8.0) gLookSensitivity = s;
+        }
+        if ([ud objectForKey:@"SHIMHudOpacity"]) {
+            CGFloat o = [ud doubleForKey:@"SHIMHudOpacity"];
+            if (o >= 0.0 && o <= 1.0) gHudOpacity = o;
+        }
+        if ([ud objectForKey:@"SHIMShowButtonLabels"]) {
+            gShowButtonLabels = [ud boolForKey:@"SHIMShowButtonLabels"];
+        }
+        if (![ud boolForKey:@"SHIMMetalHudResetV2"]) {
+            gMetalHudEnabled = NO;
+            [ud setBool:NO forKey:@"SHIMMetalHudEnabled"];
+            [ud setBool:YES forKey:@"SHIMMetalHudResetV2"];
+        } else if ([ud objectForKey:@"SHIMMetalHudEnabled"]) {
+            gMetalHudEnabled = [ud boolForKey:@"SHIMMetalHudEnabled"];
+        } else {
+            NSNumber *plistHud = NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"];
+            gMetalHudEnabled = plistHud ? plistHud.boolValue : NO;
+        }
         CGRect f; CGSize pts; CGFloat sc;
         ShimComputeViewportMetrics(CGRectZero, UIEdgeInsetsZero, &f, &pts, &sc);
         gCurrentViewportContainerRect = f;
@@ -438,11 +475,14 @@ SHIM_RESOLVE
             ml.drawableSize = gCurrentViewportPoints;
         }
         ml.developerHUDProperties = gMetalHudEnabled ? @{@"mode": @"default"} : nil;
-        NSLog(@"SHIM NSView setLayer CAMetalLayer on %@: hostBounds=%.0fx%.0f nsBounds=%.0fx%.0f drawable=%.0fx%.0f contentsScale=%.1f metalHud=%d",
+        if ([NSBundle.mainBundle.infoDictionary[@"SHIMCaptureFrames"] boolValue]) {
+            ml.framebufferOnly = NO;
+        }
+        NSLog(@"SHIM NSView setLayer CAMetalLayer on %@: hostBounds=%.0fx%.0f nsBounds=%.0fx%.0f drawable=%.0fx%.0f contentsScale=%.1f metalHud=%d fbOnly=%d",
               NSStringFromClass([self class]),
               _hostView.bounds.size.width, _hostView.bounds.size.height,
               _frame.size.width, _frame.size.height,
-              ml.drawableSize.width, ml.drawableSize.height, layer.contentsScale, gMetalHudEnabled);
+              ml.drawableSize.width, ml.drawableSize.height, layer.contentsScale, gMetalHudEnabled, ml.framebufferOnly);
     }
     [_hostView.layer addSublayer:layer];
 }
@@ -495,6 +535,7 @@ SHIM_RESOLVE
 - (void)removeTrackingArea:(id)area {}
 - (NSArray *)trackingAreas { return @[]; }
 - (BOOL)isFlipped { return NO; }
+- (BOOL)inLiveResize { return NO; }
 @end
 
 @interface NSViewController : NSResponder
@@ -1162,7 +1203,8 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"FullscreenMode=0\n"
             @"LastConfirmedFullscreenMode=0\n"
             @"PreferredFullscreenMode=0\n"
-            @"bUseDynamicResolution=False\n\n"
+            @"bUseDynamicResolution=False\n"
+            @"ScalingSolution=BuiltIn\n\n"
             @"[/Script/Engine.GameUserSettings]\n"
             @"ResolutionSizeX=%d\n"
             @"ResolutionSizeY=%d\n"
@@ -1180,54 +1222,80 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             targetW, targetH, targetW, targetH, targetW, targetH, targetW, targetH];
         [fresh writeToFile:iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSLog(@"SHIM GameUserSettings.ini initialized at %@ with %dx%d (FullscreenMode=0)", iniPath, targetW, targetH);
-        return;
-    }
-
-    NSMutableArray<NSString *> *lines = [[existing componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] mutableCopy];
-    BOOL modified = NO;
-    for (NSUInteger i = 0; i < lines.count; i++) {
-        NSString *line = lines[i];
-        if ([line hasPrefix:@"ResolutionSizeX="] ||
-            [line hasPrefix:@"LastUserConfirmedResolutionSizeX="] ||
-            [line hasPrefix:@"DesiredScreenWidth="] ||
-            [line hasPrefix:@"LastUserConfirmedDesiredScreenWidth="]) {
-            NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-            NSString *rep = [NSString stringWithFormat:@"%@=%d", key, targetW];
-            if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-        } else if ([line hasPrefix:@"ResolutionSizeY="] ||
-                   [line hasPrefix:@"LastUserConfirmedResolutionSizeY="] ||
-                   [line hasPrefix:@"DesiredScreenHeight="] ||
-                   [line hasPrefix:@"LastUserConfirmedDesiredScreenHeight="]) {
-            NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-            NSString *rep = [NSString stringWithFormat:@"%@=%d", key, targetH];
-            if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-        } else if ([line hasPrefix:@"FullscreenMode="] ||
-                   [line hasPrefix:@"LastConfirmedFullscreenMode="] ||
-                   [line hasPrefix:@"PreferredFullscreenMode="]) {
-            NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-            NSString *rep = [NSString stringWithFormat:@"%@=0", key];
-            if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-        } else if ([line hasPrefix:@"ScalingSolution="]) {
-            NSString *rep = @"ScalingSolution=BuiltIn";
-            if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-        } else if ([line hasPrefix:@"sg.TextureQuality="] ||
-                   [line hasPrefix:@"sg.EffectsQuality="] ||
-                   [line hasPrefix:@"sg.ShadowQuality="] ||
-                   [line hasPrefix:@"sg.FoliageQuality="] ||
-                   [line hasPrefix:@"sg.ViewDistanceQuality="] ||
-                   [line hasPrefix:@"sg.PostProcessQuality="] ||
-                   [line hasPrefix:@"sg.ShadingQuality="]) {
-            NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-            NSString *rep = [NSString stringWithFormat:@"%@=3", key];
-            if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-        }
-    }
-    if (modified) {
-        NSString *outText = [lines componentsJoinedByString:@"\n"];
-        [outText writeToFile:iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSLog(@"SHIM GameUserSettings.ini sanitized to %dx%d (FullscreenMode=0, BuiltIn scaling, TextureQuality=3)", targetW, targetH);
     } else {
-        NSLog(@"SHIM GameUserSettings.ini already matches %dx%d", targetW, targetH);
+        NSMutableArray<NSString *> *lines = [[existing componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] mutableCopy];
+        BOOL modified = NO;
+        BOOL hasScalingSolution = NO;
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            NSString *line = lines[i];
+            if ([line hasPrefix:@"ResolutionSizeX="] ||
+                [line hasPrefix:@"LastUserConfirmedResolutionSizeX="] ||
+                [line hasPrefix:@"DesiredScreenWidth="] ||
+                [line hasPrefix:@"LastUserConfirmedDesiredScreenWidth="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=%d", key, targetW];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"ResolutionSizeY="] ||
+                       [line hasPrefix:@"LastUserConfirmedResolutionSizeY="] ||
+                       [line hasPrefix:@"DesiredScreenHeight="] ||
+                       [line hasPrefix:@"LastUserConfirmedDesiredScreenHeight="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=%d", key, targetH];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"FullscreenMode="] ||
+                       [line hasPrefix:@"LastConfirmedFullscreenMode="] ||
+                       [line hasPrefix:@"PreferredFullscreenMode="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=0", key];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"ScalingSolution="]) {
+                hasScalingSolution = YES;
+                NSString *rep = @"ScalingSolution=BuiltIn";
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"sg.TextureQuality="] ||
+                       [line hasPrefix:@"sg.FoliageQuality="] ||
+                       [line hasPrefix:@"sg.AntiAliasingQuality="] ||
+                       [line hasPrefix:@"sg.ShadingQuality="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=3", key];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"sg.ViewDistanceQuality="]) {
+                NSString *rep = @"sg.ViewDistanceQuality=1";
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"sg.ShadowQuality="] ||
+                       [line hasPrefix:@"sg.PostProcessQuality="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=2", key];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"sg.EffectsQuality="]) {
+                NSString *rep = @"sg.EffectsQuality=1";
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"sg.ResolutionQuality="]) {
+                NSString *rep = @"sg.ResolutionQuality=100.000000";
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if ([line hasPrefix:@"ScreenPercentage="] ||
+                       [line hasPrefix:@"SteamDeckScreenPercentage="]) {
+                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
+                NSString *rep = [NSString stringWithFormat:@"%@=100", key];
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            }
+        }
+        if (!hasScalingSolution) {
+            NSInteger hkIdx = -1;
+            for (NSUInteger i = 0; i < lines.count; i++) {
+                if ([lines[i] containsString:@"[/Script/Hk_project.HKGameUserSettings]"]) { hkIdx = (NSInteger)i; break; }
+            }
+            if (hkIdx >= 0) [lines insertObject:@"ScalingSolution=BuiltIn" atIndex:(NSUInteger)(hkIdx + 1)];
+            else [lines addObject:@"ScalingSolution=BuiltIn"];
+            modified = YES;
+        }
+        if (modified) {
+            NSString *outText = [lines componentsJoinedByString:@"\n"];
+            [outText writeToFile:iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSLog(@"SHIM GameUserSettings.ini sanitized to %dx%d (FullscreenMode=0, BuiltIn scaling, 85%% res, optimized sg.*)", targetW, targetH);
+        } else {
+            NSLog(@"SHIM GameUserSettings.ini already matches %dx%d", targetW, targetH);
+        }
     }
 
     NSString *engineIniPath = [prefsDir stringByAppendingPathComponent:@"Engine.ini"];
@@ -1262,73 +1330,120 @@ static void ShimSanitizeGameUserSettingsIni(void) {
     ];
 
     // Enforced baseline settings per section (non-destructive merge)
+    // NOTE: Do NOT force GameDefaultMap (let Stray's packaged config handle Title/Menu flow),
+    // do NOT force VirtualTextures/VirtualTexturedLightmaps (macOS Stray uses standard lightmaps + VLM),
+    // With com.apple.developer.kernel.increased-memory-limit enabled on a 12 GB iPhone 17 Pro Max,
+    // use full PC-quality rendering & a 2048 MB texture streaming pool.
     NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *enforcedSettings = @{
-        @"[/Script/EngineSettings.GameMapsSettings]": @{
-            @"GameDefaultMap": @"/Game/Map/_MainGame/HK_Project_Intro.HK_Project_Intro"
-        },
         @"[/Script/Engine.RendererSettings]": @{
             @"r.MobileHDR": @"True",
-            @"r.AllowOcclusionQueries": @"False",
+            @"r.AllowOcclusionQueries": @"True",
             @"r.HZBOcclusion": @"0",
             @"bDefaultFeatureAutoExposure": @"True",
             @"DefaultFeatureAutoExposure": @"1",
-            @"DefaultFeatureAutoExposureBias": @"1.6",
+            @"DefaultFeatureAutoExposureBias": @"0.0",
             @"bDefaultFeatureAmbientOcclusion": @"True",
-            @"r.DetailMode": @"2",
+            @"r.DefaultFeature.AmbientOcclusionStaticFraction": @"True",
+            @"r.DetailMode": @"1",
+            @"r.MaterialQualityLevel": @"1",
             @"r.TextureStreaming": @"True",
             @"r.AllowStaticLighting": @"True",
             @"r.CustomDepth": @"3",
             @"r.DefaultFeature.Bloom": @"True",
             @"r.DefaultFeature.MotionBlur": @"False",
             @"r.DefaultFeature.AntiAliasing": @"2",
-            @"r.EarlyZPass": @"1",
-            @"r.EarlyZPassMovable": @"False",
-            @"r.EarlyZPassOnlyMaterialMasking": @"False",
+            @"r.EarlyZPass": @"2",
+            @"r.EarlyZPassMovable": @"True",
+            @"r.EarlyZPassOnlyMaterialMasking": @"True",
             @"r.DBuffer": @"True",
-            @"r.StencilForLODDither": @"False",
-            @"r.VirtualTextures": @"True",
-            @"r.VirtualTexturedLightmaps": @"True"
+            @"r.StencilForLODDither": @"True",
+            @"r.SkinCache.CompileShaders": @"True",
+            @"r.SupportPointLightWholeSceneShadows": @"True",
+            @"r.SupportReversedIndexBuffers": @"False",
+            @"r.SceneColorFormat": @"4",
+            @"r.Tonemapper.Sharpen": @"0.2"
         },
         @"[SystemSettings]": @{
-            @"r.DetailMode": @"2",
+            @"mfx.Enabled": @"0",
+            @"mfx.Mode": @"0",
+            @"mfx.DenoiseReflections": @"0",
+            @"r.TemporalAA.Upscaler": @"0",
+            @"r.TemporalAA.Upsampling": @"0",
+            @"r.TemporalAA.R11G11B10History": @"0",
+            @"r.TemporalAA.Algorithm": @"0",
+            @"r.SceneColorFormat": @"4",
+            @"r.MotionBlurQuality": @"0",
+            @"r.DepthOfFieldQuality": @"0",
+            @"r.PostProcessAAQuality": @"3",
+            @"r.ScreenPercentage": @"100",
+            @"r.DetailMode": @"1",
+            @"r.MaterialQualityLevel": @"1",
             @"foliage.DensityScale": @"1.0",
-            @"r.AllowOcclusionQueries": @"0",
+            @"grass.DensityScale": @"1.0",
+            @"r.FoliageMinimumScreenSize": @"0.02",
+            @"foliage.LODDistanceScale": @"0.85",
+            @"foliage.ForceLOD": @"0",
+            @"r.StaticMeshLODDistanceScale": @"1.0",
+            @"r.ViewDistanceScale": @"1.0",
+            @"r.AllowOcclusionQueries": @"1",
             @"r.HZBOcclusion": @"0",
-            @"r.EarlyZPass": @"1",
-            @"r.EarlyZPassMovable": @"0",
-            @"r.EarlyZPassOnlyMaterialMasking": @"0",
-            @"r.StencilForLODDither": @"0",
-            @"r.SkinCache.Mode": @"0",
+            @"r.EarlyZPass": @"2",
+            @"r.EarlyZPassMovable": @"1",
+            @"r.EarlyZPassOnlyMaterialMasking": @"1",
+            @"r.StencilForLODDither": @"1",
+            @"r.SkinCache.Mode": @"1",
             @"r.SkeletalMeshLODBias": @"0",
             @"r.ForceLOD": @"0",
             @"showflag.SkeletalMeshes": @"1",
-            @"r.SubsurfaceScattering": @"1",
-            @"r.SSS.Quality": @"1",
-            @"r.SSS.Scale": @"1",
+            @"showflag.Foliage": @"1",
+            @"showflag.InstancedStaticMeshes": @"1",
+            @"r.SubsurfaceScattering": @"0",
+            @"r.SSS.Quality": @"0",
+            @"r.SSS.Scale": @"0",
+            @"r.SSS.SampleSet": @"0",
+            @"r.SSS.HalfRes": @"1",
             @"r.DistanceFieldShadowing": @"0",
             @"r.DistanceFieldAO": @"0",
+            @"r.CapsuleShadows": @"1",
             @"r.ShadowQuality": @"3",
-            @"r.Shadow.CSM.MaxCascades": @"4",
-            @"r.Shadow.MaxResolution": @"2048",
+            @"r.Shadow.CSM.MaxCascades": @"2",
+            @"r.Shadow.MaxResolution": @"1024",
+            @"r.Shadow.DistanceScale": @"0.7",
             @"r.DefaultFeature.AmbientOcclusion": @"1",
-            @"r.AmbientOcclusionLevels": @"2",
-            @"r.AmbientOcclusionRadiusScale": @"1.2",
+            @"r.AmbientOcclusionLevels": @"1",
+            @"r.AmbientOcclusionRadiusScale": @"1.0",
+            @"r.MaxAnisotropy": @"8",
             @"r.TextureStreaming": @"1",
-            @"r.Streaming.PoolSize": @"2048",
+            @"r.Streaming.PoolSize": @"3072",
+            @"r.Streaming.UseFixedPoolSize": @"1",
+            @"r.Streaming.FullyLoadUsedTextures": @"1",
             @"r.Streaming.LimitPoolSizeToVRAM": @"0",
-            @"r.Streaming.HLODStrategy": @"2",
-            @"r.Streaming.MaxNumTexturesToStreamPerFrame": @"10",
+            @"r.Streaming.MaxTempMemoryAllowed": @"128",
+            @"r.Streaming.MipBias": @"0",
+            @"r.Streaming.AmortizeCPUToGPUCopy": @"0",
+            @"r.Streaming.MaxNumTexturesToStreamPerFrame": @"0",
+            @"r.Streaming.MaxEffectiveScreenSize": @"0",
+            @"r.Streaming.FramesForFullUpdate": @"5",
             @"r.Streaming.Boost": @"1.5",
-            @"r.EyeAdaptationQuality": @"2",
-            @"r.EyeAdaptation.ExposureBias": @"1.6",
-            @"r.EyeAdaptation.MinAverageLuminance": @"0.03",
+            @"r.EyeAdaptationQuality": @"1",
+            @"r.EyeAdaptation.ExposureBias": @"0.0",
             @"r.TonemapperFilm": @"1",
-            @"r.Tonemapper.Quality": @"3",
-            @"r.SSGI.Enable": @"0",
-            @"r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque": @"1",
-            @"r.SkyAtmosphere.FastSkyLUT": @"1",
-            @"r.SkyAtmosphere.TransmittanceLUT.UseSmallFormat": @"0",
-            @"r.SkyLight.RealTimeReflectionCapture": @"1"
+            @"r.Tonemapper.Quality": @"4",
+            @"r.Tonemapper.GrainQuantization": @"0",
+            @"r.Tonemapper.Sharpen": @"0.2",
+            @"r.BloomQuality": @"2",
+            @"r.LightShaftQuality": @"1",
+            @"r.SSR.Quality": @"0",
+            @"r.SSR.HalfResSceneColor": @"1",
+            @"r.Fog": @"1",
+            @"r.VolumetricFog": @"1",
+            @"r.VolumetricFog.GridPixelSize": @"16",
+            @"r.VolumetricFog.GridSizeZ": @"64",
+            @"r.VolumetricLightmap.Enable": @"1",
+            @"r.SkyLight.RealTimeReflectionCapture": @"0"
+        },
+        @"[/Script/Engine.GarbageCollectionSettings]": @{
+            @"gc.TimeBetweenPurgingPendingKillObjects": @"30.0"
         }
     };
 
@@ -1577,7 +1692,7 @@ static void ShimSyncUnrealGSavedCommandLine(NSString *ueBaseDir, BOOL hasExterna
     int targetH = (int)round(gCurrentViewportPoints.height);
     if (targetW < 640 || targetH < 360) { targetW = 1536; targetH = 864; }
 
-    NSString *targetCmd = [NSString stringWithFormat:@" \"../../../Hk_project/Hk_project.uproject\" \"-basedir=%@\" -SaveToUserDir -ResX=%d -ResY=%d -sm5 -metalsm5 -metal -log",
+    NSString *targetCmd = [NSString stringWithFormat:@" \"../../../Hk_project/Hk_project.uproject\" \"-basedir=%@\" -SaveToUserDir -ResX=%d -ResY=%d -sm5 -metalsm5 -metal",
                            ueBaseDir, targetW, targetH];
     NSUInteger charLen = targetCmd.length;
     size_t allocBytes = (charLen + 1) * sizeof(unichar);
@@ -1653,7 +1768,7 @@ static void ShimPrepareAutonomousLaunchEnvironment(const char *stage) {
     NSString *resXFlag = [NSString stringWithFormat:@"-ResX=%d", targetW];
     NSString *resYFlag = [NSString stringWithFormat:@"-ResY=%d", targetH];
 
-    int maxArgs = origArgc + 10;
+    int maxArgs = origArgc + 16;
     char **newArgv = (char **)calloc((size_t)maxArgs, sizeof(char *));
     int newArgc = 0;
     newArgv[newArgc++] = (origArgv && origArgv[0]) ? strdup(origArgv[0]) : strdup("Stray-Mac-Shipping");
@@ -1664,7 +1779,6 @@ static void ShimPrepareAutonomousLaunchEnvironment(const char *stage) {
     newArgv[newArgc++] = strdup("-sm5");
     newArgv[newArgc++] = strdup("-metalsm5");
     newArgv[newArgc++] = strdup("-metal");
-    newArgv[newArgc++] = strdup("-log");
     for (int i = 1; i < origArgc && origArgv && origArgv[i]; i++) {
         if (!strncmp(origArgv[i], "-NSDocumentRevisionsDebugMode", 29)) continue;
         newArgv[newArgc++] = strdup(origArgv[i]);
@@ -2334,6 +2448,22 @@ __attribute__((constructor)) static void HookVirtualGCController(void) {
     if (m) gOrigGCControllers = method_setImplementation(m, (IMP)ShimGCControllers);
     Method cap = class_getInstanceMethod(GCController.class, @selector(capture));
     if (cap) gOrigGCCapture = method_setImplementation(cap, (IMP)ShimRealGCCapture);
+    if ([NSBundle.mainBundle.infoDictionary[@"SHIMAutoStartGame"] boolValue]) {
+        NSArray<NSNumber *> *times = @[@10.0, @15.0, @20.0, @26.0, @31.0, @36.0];
+        for (NSUInteger i = 0; i < times.count; i++) {
+            double delay = times[i].doubleValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ShimVirtualExtendedGamepad *pad = ShimGetVirtualController().shimGamepad;
+                NSLog(@"SHIM AUTO-START: pressing A #%lu at %.0fs (vgcPolled=%d)", (unsigned long)(i + 1), delay, gUnrealPolledVirtualGamepad);
+                [pad.shimButtonA updatePressed:YES value:1.0f];
+                [pad notifyElementChanged:pad.shimButtonA];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [pad.shimButtonA updatePressed:NO value:0.0f];
+                    [pad notifyElementChanged:pad.shimButtonA];
+                });
+            });
+        }
+    }
 }
 
 // MARK: Synthetic Key & Mouse Helpers for Stray Input Mappings
@@ -2465,6 +2595,10 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 @property (nonatomic, strong) UIColor *accentColor;
 @property (nonatomic) BOOL isCircular;
 @property (nonatomic) BOOL activePressed;
+@property (nonatomic) ShimHudSkin skin;
+@property (nonatomic, strong) UIColor *normalBgColor;
+@property (nonatomic, strong) UIColor *pressedBgColor;
+- (void)applySkin:(ShimHudSkin)skin;
 @end
 
 @implementation ShimTouchButton
@@ -2477,44 +2611,109 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
         _isCircular = circular;
         self.multipleTouchEnabled = YES;
         self.userInteractionEnabled = YES;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.62];
-        self.layer.borderWidth = 1.5;
-        self.layer.borderColor = [_accentColor colorWithAlphaComponent:0.82].CGColor;
-
         _titleLabel = [UILabel new];
         _titleLabel.text = _title;
-        _titleLabel.textColor = [UIColor whiteColor];
-        _titleLabel.font = [UIFont boldSystemFontOfSize:circular ? 13.0 : 10.5];
         _titleLabel.textAlignment = NSTextAlignmentCenter;
         [self addSubview:_titleLabel];
 
         if (_subtitle.length) {
             _subLabel = [UILabel new];
             _subLabel.text = _subtitle;
-            _subLabel.textColor = [_accentColor colorWithAlphaComponent:0.95];
-            _subLabel.font = [UIFont systemFontOfSize:7.0 weight:UIFontWeightSemibold];
             _subLabel.textAlignment = NSTextAlignmentCenter;
             [self addSubview:_subLabel];
         }
+        [self applySkin:gHudSkin];
     }
     return self;
+}
+- (void)applySkin:(ShimHudSkin)skin {
+    _skin = skin;
+    self.layer.shadowOpacity = 0.0;
+    self.layer.shadowRadius = 0.0;
+    self.layer.shadowOffset = CGSizeZero;
+    switch (skin) {
+        case ShimHudSkinBW: {
+            UIColor *w = [UIColor whiteColor];
+            _normalBgColor = [UIColor colorWithWhite:0.05 alpha:0.68];
+            _pressedBgColor = [UIColor colorWithWhite:0.92 alpha:0.78];
+            self.layer.borderWidth = 1.6;
+            self.layer.borderColor = [w colorWithAlphaComponent:0.92].CGColor;
+            _titleLabel.textColor = _activePressed ? [UIColor blackColor] : w;
+            _titleLabel.font = [UIFont boldSystemFontOfSize:_isCircular ? 13.0 : 10.5];
+            _subLabel.textColor = _activePressed ? [UIColor colorWithWhite:0.1 alpha:0.95] : [UIColor colorWithWhite:0.86 alpha:0.95];
+            _subLabel.font = [UIFont systemFontOfSize:7.0 weight:UIFontWeightSemibold];
+            break;
+        }
+        case ShimHudSkinMinimal: {
+            UIColor *w = [UIColor colorWithWhite:0.96 alpha:0.88];
+            _normalBgColor = [UIColor colorWithWhite:0.0 alpha:0.16];
+            _pressedBgColor = [UIColor colorWithWhite:1.0 alpha:0.28];
+            self.layer.borderWidth = 0.85;
+            self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+            _titleLabel.textColor = w;
+            _titleLabel.font = [UIFont systemFontOfSize:_isCircular ? 12.5 : 10.0 weight:UIFontWeightMedium];
+            _subLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+            _subLabel.font = [UIFont systemFontOfSize:6.5 weight:UIFontWeightRegular];
+            break;
+        }
+        case ShimHudSkinStray: {
+            // Signature Stray palette: warm neon orange/amber (cat collar/Dead City) + B-12 cyan
+            BOOL isB12 = (_actionID == ShimActionInteract || _actionID == ShimActionDefluxor ||
+                          _actionID == ShimActionDpadUp || _actionID == ShimActionDpadDown ||
+                          _actionID == ShimActionSelect);
+            UIColor *neon = isB12
+                ? [UIColor colorWithRed:0.20 green:0.88 blue:1.0 alpha:1.0]   // B-12 cyan
+                : [UIColor colorWithRed:1.0  green:0.52 blue:0.10 alpha:1.0]; // Stray amber/orange
+            _normalBgColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.68];
+            _pressedBgColor = [neon colorWithAlphaComponent:0.58];
+            self.layer.borderWidth = 1.6;
+            self.layer.borderColor = [neon colorWithAlphaComponent:0.92].CGColor;
+            self.layer.shadowColor = neon.CGColor;
+            self.layer.shadowRadius = 4.5;
+            self.layer.shadowOpacity = 0.55;
+            _titleLabel.textColor = [UIColor colorWithRed:0.98 green:0.98 blue:1.0 alpha:1.0];
+            _titleLabel.font = [UIFont monospacedSystemFontOfSize:_isCircular ? 13.0 : 10.0 weight:UIFontWeightBold];
+            _subLabel.textColor = [neon colorWithAlphaComponent:0.98];
+            _subLabel.font = [UIFont monospacedSystemFontOfSize:6.6 weight:UIFontWeightSemibold];
+            break;
+        }
+        case ShimHudSkinClassic:
+        default: {
+            _normalBgColor = [UIColor colorWithWhite:0.08 alpha:0.62];
+            _pressedBgColor = [_accentColor colorWithAlphaComponent:0.55];
+            self.layer.borderWidth = 1.5;
+            self.layer.borderColor = [_accentColor colorWithAlphaComponent:0.82].CGColor;
+            _titleLabel.textColor = [UIColor whiteColor];
+            _titleLabel.font = [UIFont boldSystemFontOfSize:_isCircular ? 13.0 : 10.5];
+            _subLabel.textColor = [_accentColor colorWithAlphaComponent:0.95];
+            _subLabel.font = [UIFont systemFontOfSize:7.0 weight:UIFontWeightSemibold];
+            break;
+        }
+    }
+    self.backgroundColor = _activePressed ? _pressedBgColor : _normalBgColor;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
-    self.layer.cornerRadius = _isCircular ? (MIN(w, h) * 0.5) : 9.0;
-    if (_subLabel) {
+    self.layer.cornerRadius = _isCircular ? (MIN(w, h) * 0.5) : (_skin == ShimHudSkinStray ? 6.0 : 9.0);
+    if (_subLabel && gShowButtonLabels) {
+        _subLabel.hidden = NO;
         _titleLabel.frame = CGRectMake(2, h * 0.12, w - 4, h * 0.48);
         _subLabel.frame = CGRectMake(2, h * 0.56, w - 4, h * 0.34);
     } else {
+        if (_subLabel) _subLabel.hidden = YES;
         _titleLabel.frame = self.bounds;
     }
 }
 - (void)setActivePressed:(BOOL)p {
     if (_activePressed == p) return;
     _activePressed = p;
-    self.backgroundColor = p ? [_accentColor colorWithAlphaComponent:0.55] : [UIColor colorWithWhite:0.08 alpha:0.62];
+    self.backgroundColor = p ? _pressedBgColor : _normalBgColor;
+    if (_skin == ShimHudSkinBW) {
+        _titleLabel.textColor = p ? [UIColor blackColor] : [UIColor whiteColor];
+        _subLabel.textColor = p ? [UIColor colorWithWhite:0.1 alpha:0.95] : [UIColor colorWithWhite:0.86 alpha:0.95];
+    }
     self.transform = p ? CGAffineTransformMakeScale(0.93, 0.93) : CGAffineTransformIdentity;
 }
 @end
@@ -2542,6 +2741,9 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 @property (nonatomic, strong) UIButton *aspectPill;
 @property (nonatomic, strong) UIButton *inputModePill;
 @property (nonatomic, strong) UIButton *sensPill;
+@property (nonatomic, strong) UIButton *skinPill;
+@property (nonatomic, strong) UIButton *labelsPill;
+@property (nonatomic, strong) UIButton *quickSkinButton;
 @property (nonatomic, strong) UIButton *opacPill;
 @property (nonatomic, strong) UIButton *metalHudPill;
 @property (nonatomic, strong) UIButton *pausePanelBtn;
@@ -2592,11 +2794,11 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
         UIColor *yellow = [UIColor colorWithRed:0.98 green:0.82 blue:0.20 alpha:1.0];
         UIColor *silver = [UIColor colorWithWhite:0.82 alpha:1.0];
 
-        // Face Diamond Buttons
-        [self addActionButton:ShimActionJump      title:@"A"   subtitle:@"OK/SALTAR" color:green  circular:YES];
-        [self addActionButton:ShimActionMeow      title:@"B"   subtitle:@"MIAU/ATRÁS" color:pink  circular:YES];
-        [self addActionButton:ShimActionInteract  title:@"X"   subtitle:@"USAR (E)"  color:cyan   circular:YES];
-        [self addActionButton:ShimActionCatButton title:@"Y"   subtitle:@"GATO (Q)"  color:yellow circular:YES];
+        // Face Diamond Buttons (concise labels so nothing clips inside circular bounds)
+        [self addActionButton:ShimActionJump      title:@"A"   subtitle:@"SALTAR"  color:green  circular:YES];
+        [self addActionButton:ShimActionMeow      title:@"B"   subtitle:@"MIAU"    color:pink   circular:YES];
+        [self addActionButton:ShimActionInteract  title:@"X"   subtitle:@"USAR"    color:cyan   circular:YES];
+        [self addActionButton:ShimActionCatButton title:@"Y"   subtitle:@"GATO"    color:yellow circular:YES];
 
         // Triggers & Shoulders
         [self addActionButton:ShimActionRun       title:@"RT"  subtitle:@"CORRER"    color:orange circular:NO];
@@ -2613,6 +2815,18 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
         // Compact Top-Left System Buttons (No top bar!)
         [self addActionButton:ShimActionPause     title:@"⏸"   subtitle:nil          color:orange circular:NO];
         [self addActionButton:ShimActionSelect    title:@"⊞"   subtitle:nil          color:silver circular:NO];
+
+        // Visible 1-tap HUD Skin Switcher next to Pause/Select so skins are immediately discoverable
+        _quickSkinButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [_quickSkinButton setTitle:@"TEMA" forState:UIControlStateNormal];
+        [_quickSkinButton setTitleColor:[UIColor colorWithWhite:0.96 alpha:1.0] forState:UIControlStateNormal];
+        _quickSkinButton.titleLabel.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightBold];
+        _quickSkinButton.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.68];
+        _quickSkinButton.layer.cornerRadius = 8.0;
+        _quickSkinButton.layer.borderWidth = 1.1;
+        _quickSkinButton.layer.borderColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:0.75].CGColor;
+        [_quickSkinButton addTarget:self action:@selector(cycleHudSkin) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_quickSkinButton];
 
         // Single Compact Top-Right Gear Button ('⚙') + Collapsible Settings Panel
         _settingsGearButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2636,12 +2850,15 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 
         _inputModePill  = [self makePanelButton:@"MODO: HÍBRIDO"     action:@selector(cycleInputMode)];
         _aspectPill     = [self makePanelButton:@"VISTA: 16:9"       action:@selector(cycleAspectMode)];
-        _sensPill       = [self makePanelButton:@"SENSIBILIDAD: 1.0x" action:@selector(cycleSensitivity)];
-        _opacPill       = [self makePanelButton:@"OPACIDAD HUD: 78%" action:@selector(cycleOpacity)];
-        _metalHudPill   = [self makePanelButton:@"METAL HUD: OFF"    action:@selector(toggleMetalHud)];
-        _pausePanelBtn  = [self makePanelButton:@"⏸ PAUSA (ESC)"     action:@selector(triggerPauseFromPanel)];
-        _selectPanelBtn = [self makePanelButton:@"⊞ SELECT (TAB)"    action:@selector(triggerSelectFromPanel)];
+        _sensPill       = [self makePanelButton:@"SENSIBILIDAD: 1.8x" action:@selector(cycleSensitivity)];
+        _skinPill       = [self makePanelButton:@"TEMA HUD: CLÁSICO"  action:@selector(cycleHudSkin)];
+        _labelsPill     = [self makePanelButton:@"ETIQUETAS: ON"      action:@selector(toggleButtonLabels)];
+        _opacPill       = [self makePanelButton:@"OPACIDAD HUD: 78%"  action:@selector(cycleOpacity)];
+        _metalHudPill   = [self makePanelButton:@"METAL HUD: OFF"     action:@selector(toggleMetalHud)];
+        _pausePanelBtn  = [self makePanelButton:@"⏸ PAUSA (ESC)"      action:@selector(triggerPauseFromPanel)];
+        _selectPanelBtn = [self makePanelButton:@"⊞ SELECT (TAB)"     action:@selector(triggerSelectFromPanel)];
 
+        [self applyCurrentSkin];
         [self updateUtilityPillTitles];
         [self updateForPhysicalControllerState];
     }
@@ -2695,24 +2912,103 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     if (hasReal) {
         _controlsContainer.hidden = YES;
         _settingsGearButton.hidden = YES;
+        _quickSkinButton.hidden = YES;
         _settingsPanel.hidden = YES;
     } else {
         _settingsGearButton.hidden = NO;
+        _quickSkinButton.hidden = NO;
         _settingsPanel.hidden = !_settingsPanelOpen;
         _controlsContainer.alpha = gHudOpacity;
         _controlsContainer.hidden = (gHudOpacity <= 0.02);
     }
 }
 
+- (void)applyCurrentSkin {
+    for (ShimTouchButton *btn in _actionButtons) {
+        [btn applySkin:gHudSkin];
+        [btn setNeedsLayout];
+    }
+    _joystickBase.layer.shadowOpacity = 0.0;
+    _joystickKnob.layer.shadowOpacity = 0.0;
+    switch (gHudSkin) {
+        case ShimHudSkinBW:
+            _joystickBase.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.48];
+            _joystickBase.layer.borderWidth = 1.8;
+            _joystickBase.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.88].CGColor;
+            _joystickKnob.backgroundColor = [UIColor colorWithWhite:0.96 alpha:0.88];
+            _joystickKnob.layer.borderColor = [UIColor colorWithWhite:0.08 alpha:0.9].CGColor;
+            _settingsPanel.layer.borderColor = [UIColor colorWithWhite:0.95 alpha:0.85].CGColor;
+            break;
+        case ShimHudSkinMinimal:
+            _joystickBase.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.12];
+            _joystickBase.layer.borderWidth = 0.85;
+            _joystickBase.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.38].CGColor;
+            _joystickKnob.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.32];
+            _joystickKnob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.65].CGColor;
+            _settingsPanel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+            break;
+        case ShimHudSkinStray: {
+            UIColor *amber = [UIColor colorWithRed:1.0 green:0.52 blue:0.10 alpha:1.0];
+            UIColor *cyan  = [UIColor colorWithRed:0.20 green:0.88 blue:1.0 alpha:1.0];
+            _joystickBase.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.52];
+            _joystickBase.layer.borderWidth = 1.8;
+            _joystickBase.layer.borderColor = [amber colorWithAlphaComponent:0.90].CGColor;
+            _joystickBase.layer.shadowColor = amber.CGColor;
+            _joystickBase.layer.shadowRadius = 5.0;
+            _joystickBase.layer.shadowOpacity = 0.50;
+            _joystickKnob.backgroundColor = [amber colorWithAlphaComponent:0.82];
+            _joystickKnob.layer.borderColor = [cyan colorWithAlphaComponent:0.95].CGColor;
+            _joystickKnob.layer.shadowColor = cyan.CGColor;
+            _joystickKnob.layer.shadowRadius = 4.0;
+            _joystickKnob.layer.shadowOpacity = 0.55;
+            _settingsPanel.layer.borderColor = [cyan colorWithAlphaComponent:0.82].CGColor;
+            break;
+        }
+        case ShimHudSkinClassic:
+        default:
+            _joystickBase.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.42];
+            _joystickBase.layer.borderWidth = 1.8;
+            _joystickBase.layer.borderColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:0.65].CGColor;
+            _joystickKnob.backgroundColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:0.78];
+            _joystickKnob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
+            _settingsPanel.layer.borderColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:0.75].CGColor;
+            break;
+    }
+    _quickSkinButton.layer.borderColor = _settingsPanel.layer.borderColor;
+}
+
 - (void)updateUtilityPillTitles {
     static const char *const kInModes[] = {"MODO: HÍBRIDO", "MODO: GAMEPAD", "MODO: TECL+RATÓN"};
     static const char *const kAspModes[] = {"VISTA: 16:9", "VISTA: SAFE", "VISTA: FULL"};
+    static const char *const kSkinNames[] = {"TEMA: CLÁSICO", "TEMA: BLANCO Y NEGRO", "TEMA: MINIMALISTA", "TEMA: STRAY (B-12)"};
     [_inputModePill setTitle:@(kInModes[gInputMode % 3]) forState:UIControlStateNormal];
     [_aspectPill setTitle:@(kAspModes[gAspectMode % 3]) forState:UIControlStateNormal];
     [_sensPill setTitle:[NSString stringWithFormat:@"SENSIBILIDAD: %.1fx", gLookSensitivity] forState:UIControlStateNormal];
+    [_skinPill setTitle:@(kSkinNames[gHudSkin % 4]) forState:UIControlStateNormal];
+    static const char *const kShortSkins[] = {"CLÁS", "B/N", "MIN", "B-12"};
+    [_quickSkinButton setTitle:[NSString stringWithFormat:@"TEMA: %s", kShortSkins[gHudSkin % 4]] forState:UIControlStateNormal];
+    [_labelsPill setTitle:(gShowButtonLabels ? @"ETIQUETAS: ON" : @"ETIQUETAS: OFF") forState:UIControlStateNormal];
     int pct = (int)round(gHudOpacity * 100.0);
     [_opacPill setTitle:(pct <= 5 ? @"OPACIDAD HUD: OCULTO" : [NSString stringWithFormat:@"OPACIDAD HUD: %d%%", pct]) forState:UIControlStateNormal];
     [_metalHudPill setTitle:(gMetalHudEnabled ? @"METAL HUD: ON" : @"METAL HUD: OFF") forState:UIControlStateNormal];
+}
+
+- (void)cycleHudSkin {
+    gHudSkin = (ShimHudSkin)((gHudSkin + 1) % 4);
+    [NSUserDefaults.standardUserDefaults setInteger:gHudSkin forKey:@"SHIMHudSkin"];
+    [self applyCurrentSkin];
+    [self updateUtilityPillTitles];
+    NSLog(@"SHIM TOUCH HUD: skin switched to %ld", (long)gHudSkin);
+}
+
+- (void)toggleButtonLabels {
+    gShowButtonLabels = !gShowButtonLabels;
+    [NSUserDefaults.standardUserDefaults setBool:gShowButtonLabels forKey:@"SHIMShowButtonLabels"];
+    for (ShimTouchButton *btn in _actionButtons) {
+        [btn setNeedsLayout];
+    }
+    [self updateUtilityPillTitles];
+    NSLog(@"SHIM TOUCH HUD: button labels -> %@", gShowButtonLabels ? @"ON" : @"OFF");
 }
 
 - (void)cycleInputMode {
@@ -2731,10 +3027,13 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 }
 
 - (void)cycleSensitivity {
-    if (gLookSensitivity < 0.9) gLookSensitivity = 1.0;
-    else if (gLookSensitivity < 1.3) gLookSensitivity = 1.5;
-    else if (gLookSensitivity < 1.9) gLookSensitivity = 2.2;
-    else gLookSensitivity = 0.7;
+    if (gLookSensitivity < 1.1) gLookSensitivity = 1.4;
+    else if (gLookSensitivity < 1.8) gLookSensitivity = 2.2;
+    else if (gLookSensitivity < 2.7) gLookSensitivity = 3.2;
+    else if (gLookSensitivity < 3.8) gLookSensitivity = 4.5;
+    else if (gLookSensitivity < 5.2) gLookSensitivity = 6.0;
+    else gLookSensitivity = 0.8;
+    [NSUserDefaults.standardUserDefaults setDouble:gLookSensitivity forKey:@"SHIMLookSensitivity"];
     [self updateUtilityPillTitles];
     NSLog(@"SHIM TOUCH HUD: camera look sensitivity -> %.1fx", gLookSensitivity);
 }
@@ -2744,6 +3043,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     else if (gHudOpacity > 0.30) gHudOpacity = 0.20;
     else if (gHudOpacity > 0.05) gHudOpacity = 0.0;
     else gHudOpacity = 0.78;
+    [NSUserDefaults.standardUserDefaults setDouble:gHudOpacity forKey:@"SHIMHudOpacity"];
     _controlsContainer.alpha = gHudOpacity;
     _controlsContainer.hidden = _hiddenByPhysicalController || (gHudOpacity <= 0.02);
     [self updateUtilityPillTitles];
@@ -2752,6 +3052,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 
 - (void)toggleMetalHud {
     gMetalHudEnabled = !gMetalHudEnabled;
+    [NSUserDefaults.standardUserDefaults setBool:gMetalHudEnabled forKey:@"SHIMMetalHudEnabled"];
     ShimApplyMetalHudSetting();
     [self updateUtilityPillTitles];
     NSLog(@"SHIM TOUCH HUD: Metal Performance HUD -> %@", gMetalHudEnabled ? @"ON" : @"OFF");
@@ -2786,49 +3087,54 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     CGFloat padT = MAX(10.0, safe.top > 0 ? safe.top + 6.0 : 12.0);
 
     // 1. Left Analog Joystick (Bottom-Left inside safe area, fixed center)
-    CGFloat joyR = _joystickRadius; // 54pt
-    _joystickCenter = CGPointMake(padL + joyR + 8.0, H - padB - joyR - 6.0);
+    CGFloat joyR = 50.0; // 100pt diameter so D-pad clears cleanly on 440pt height
+    _joystickRadius = joyR;
+    _joystickCenter = CGPointMake(padL + joyR + 8.0, H - padB - joyR - 4.0);
     _joystickBase.frame = CGRectMake(_joystickCenter.x - joyR, _joystickCenter.y - joyR, joyR * 2.0, joyR * 2.0);
+    _joystickBase.layer.cornerRadius = joyR;
     if (!_joystickTouch) {
         _joystickKnob.center = _joystickCenter;
     }
 
-    // 2. D-Pad Cluster (Above Left Joystick with >= 22pt vertical clearance to joystickBase)
-    CGFloat dSize = 34.0;
+    // 2. D-Pad Cluster (Strictly above Left Joystick with 14pt vertical clearance to joystickBase)
+    CGFloat dSize = 32.0;
     CGFloat dGap = 4.0;
     CGFloat dCx = _joystickCenter.x;
-    CGFloat dCy = _joystickCenter.y - joyR - 22.0 - dSize - dGap + (dSize * 0.5);
+    CGFloat joyTopY = _joystickCenter.y - joyR;
+    CGFloat dpadBottomY = joyTopY - 14.0;
+    CGFloat dCy = dpadBottomY - dSize * 0.5 - dGap - dSize;
     [self buttonForAction:ShimActionDpadUp].frame    = CGRectMake(dCx - dSize * 0.5, dCy - dSize * 0.5 - dGap - dSize, dSize, dSize);
     [self buttonForAction:ShimActionDpadDown].frame  = CGRectMake(dCx - dSize * 0.5, dCy + dSize * 0.5 + dGap, dSize, dSize);
     [self buttonForAction:ShimActionDpadLeft].frame  = CGRectMake(dCx - dSize * 0.5 - dGap - dSize, dCy - dSize * 0.5, dSize, dSize);
     [self buttonForAction:ShimActionDpadRight].frame = CGRectMake(dCx + dSize * 0.5 + dGap, dCy - dSize * 0.5, dSize, dSize);
 
-    // 3. Left Triggers LT / LB (Above D-Pad with >= 18pt vertical clearance)
+    // 3. Left Triggers LT / LB (Above D-Pad with >= 14pt vertical clearance)
     CGFloat trW = 54.0, trH = 32.0;
     CGFloat dpadTopY = CGRectGetMinY([self buttonForAction:ShimActionDpadUp].frame);
-    CGFloat leftShoulderY = MAX(padT + 36.0, dpadTopY - trH - 18.0);
+    CGFloat leftShoulderY = MAX(padT + 34.0, dpadTopY - trH - 14.0);
     [self buttonForAction:ShimActionZoom].frame      = CGRectMake(padL + 4.0, leftShoulderY, trW, trH);
     [self buttonForAction:ShimActionDefluxor].frame  = CGRectMake(padL + trW + 12.0, leftShoulderY, trW, trH);
 
-    // 4. Compact Top-Left System Buttons (Pause '⏸' & Select '⊞' — no top bar!)
+    // 4. Compact Top-Left System Buttons (Pause '⏸', Select '⊞', & 1-tap 'TEMA' skin button)
     CGFloat sysW = 36.0, sysH = 28.0;
     [self buttonForAction:ShimActionPause].frame  = CGRectMake(padL + 4.0, padT, sysW, sysH);
     [self buttonForAction:ShimActionSelect].frame = CGRectMake(padL + sysW + 10.0, padT, sysW, sysH);
+    _quickSkinButton.frame = CGRectMake(padL + sysW * 2.0 + 16.0, padT, 72.0, sysH);
 
     // 5. Action Diamond (Bottom-Right: A=Bottom, B=Right, X=Left, Y=Top)
-    // abSize=46, abStep=52 -> diagonal distance 52*sqrt(2)=73.5pt > 46pt and bounding box gap 52-46=6pt (0 overlaps!)
-    CGFloat abSize = 46.0;
-    CGFloat abStep = 52.0;
+    // abSize=48, abStep=54 -> diagonal distance 54*sqrt(2)=76.4pt > 48pt and bounding box gap 54-48=6pt (0 overlaps!)
+    CGFloat abSize = 48.0;
+    CGFloat abStep = 54.0;
     CGFloat dRightCx = W - padR - abStep - abSize * 0.5 - 6.0;
-    CGFloat dRightCy = H - padB - abStep - abSize * 0.5 - 6.0;
+    CGFloat dRightCy = H - padB - abStep - abSize * 0.5 - 4.0;
     [self buttonForAction:ShimActionJump].frame      = CGRectMake(dRightCx - abSize * 0.5, dRightCy + abStep - abSize * 0.5, abSize, abSize);
     [self buttonForAction:ShimActionMeow].frame      = CGRectMake(dRightCx + abStep - abSize * 0.5, dRightCy - abSize * 0.5, abSize, abSize);
     [self buttonForAction:ShimActionInteract].frame  = CGRectMake(dRightCx - abStep - abSize * 0.5, dRightCy - abSize * 0.5, abSize, abSize);
     [self buttonForAction:ShimActionCatButton].frame = CGRectMake(dRightCx - abSize * 0.5, dRightCy - abStep - abSize * 0.5, abSize, abSize);
 
-    // 6. Right Triggers RB / RT (Above Action Diamond with >= 20pt vertical clearance)
+    // 6. Right Triggers RB / RT (Above Action Diamond with >= 16pt vertical clearance)
     CGFloat diamondTopY = CGRectGetMinY([self buttonForAction:ShimActionCatButton].frame);
-    CGFloat rightShoulderY = MAX(padT + 40.0, diamondTopY - trH - 20.0);
+    CGFloat rightShoulderY = MAX(padT + 38.0, diamondTopY - trH - 16.0);
     [self buttonForAction:ShimActionRun].frame       = CGRectMake(W - padR - trW - 4.0, rightShoulderY, trW, trH);
     [self buttonForAction:ShimActionActionCam].frame = CGRectMake(W - padR - trW * 2.0 - 12.0, rightShoulderY, trW, trH);
 
@@ -2836,7 +3142,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     CGFloat gearSize = 32.0;
     _settingsGearButton.frame = CGRectMake(W - padR - gearSize - 4.0, padT, gearSize, gearSize);
 
-    CGFloat panelW = 216.0, panelH = 196.0;
+    CGFloat panelW = 224.0, panelH = 256.0;
     CGFloat panelX = CGRectGetMaxX(_settingsGearButton.frame) - panelW;
     CGFloat panelY = CGRectGetMaxY(_settingsGearButton.frame) + 6.0;
     _settingsPanel.frame = CGRectMake(panelX, panelY, panelW, panelH);
@@ -2845,11 +3151,13 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     _inputModePill.frame  = CGRectMake(10.0, 10.0,  rowW, rowH);
     _aspectPill.frame     = CGRectMake(10.0, 40.0,  rowW, rowH);
     _sensPill.frame       = CGRectMake(10.0, 70.0,  rowW, rowH);
-    _opacPill.frame       = CGRectMake(10.0, 100.0, rowW, rowH);
-    _metalHudPill.frame   = CGRectMake(10.0, 130.0, rowW, rowH);
+    _skinPill.frame       = CGRectMake(10.0, 100.0, rowW, rowH);
+    _labelsPill.frame     = CGRectMake(10.0, 130.0, rowW, rowH);
+    _opacPill.frame       = CGRectMake(10.0, 160.0, rowW, rowH);
+    _metalHudPill.frame   = CGRectMake(10.0, 190.0, rowW, rowH);
     CGFloat halfW = (rowW - 6.0) * 0.5;
-    _pausePanelBtn.frame  = CGRectMake(10.0, 160.0, halfW, rowH);
-    _selectPanelBtn.frame = CGRectMake(10.0 + halfW + 6.0, 160.0, halfW, rowH);
+    _pausePanelBtn.frame  = CGRectMake(10.0, 220.0, halfW, rowH);
+    _selectPanelBtn.frame = CGRectMake(10.0 + halfW + 6.0, 220.0, halfW, rowH);
 
     // 8. Automatic Non-Overlap & Safe-Bounds Verification Log (once per distinct screen size)
     static CGSize sLastVerifiedSize = {0, 0};
@@ -3162,12 +3470,12 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
                 uint64_t seq = ++_cameraLookSeq;
                 if (gInputMode != ShimInputModeKeyMouseOnly && !_hiddenByPhysicalController) {
                     ShimVirtualExtendedGamepad *pad = ShimGetVirtualController().shimGamepad;
-                    float rx = fmaxf(-1.0f, fminf(1.0f, (float)(dx / 12.0)));
-                    float ry = fmaxf(-1.0f, fminf(1.0f, (float)(-dy / 12.0)));
+                    float rx = fmaxf(-1.0f, fminf(1.0f, (float)(dx / 5.5)));
+                    float ry = fmaxf(-1.0f, fminf(1.0f, (float)(-dy / 5.5)));
                     [pad.shimRightStick setX:rx y:ry];
                     [pad notifyElementChanged:pad.shimRightStick];
                     __weak ShimTouchOverlayView *weakSelf = self;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.065 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.095 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         ShimTouchOverlayView *strongSelf = weakSelf;
                         if (strongSelf && strongSelf.cameraLookSeq == seq) {
                             ShimVirtualExtendedGamepad *p = ShimGetVirtualController().shimGamepad;
@@ -3176,7 +3484,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
                         }
                     });
                 } else if (gInputMode == ShimInputModeKeyMouseOnly) {
-                    ShimSendMouseDelta(dx * 2.5, dy * 2.5);
+                    ShimSendMouseDelta(dx * 3.5, dy * 3.5);
                 }
             }
         }

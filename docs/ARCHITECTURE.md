@@ -25,6 +25,7 @@ graph TD
         AppKit["libShim_AppKit.dylib (NSApplication -> UIKit bridge)"]
         IOKit["libShim_IOKit.dylib (Metal GPU registry emulation)"]
         CoreGraphics["libShim_CoreGraphics.dylib (Display modes)"]
+        Audio["libShim_CoreAudio + libShim_AudioToolbox (iOS audio bridge)"]
     end
 
     subgraph UnrealEngine["Unreal Engine 4 Adaptation (Hk_project)"]
@@ -41,6 +42,7 @@ graph TD
     OriginalGame --> BinaryAdaptation
     BinaryAdaptation --> RuntimeShims
     RuntimeShims --> UnrealEngine
+    Audio --> UnrealEngine
     HostWatchdog -.-> UnrealEngine
 ```
 
@@ -77,6 +79,14 @@ The runtime shims intercept calls to macOS-specific APIs and translate them to c
 
 ### C. libShim_IOKit.dylib
 - **GPU Registry Emulation:** Unreal's macOS platform layer queries IOKit (`IOServiceGetMatchingServices`) to discover GPU properties and VRAM limits. The shim emulates these registry entries by querying the actual `MTLDevice` on the iPhone.
+- **Metal Capability Compatibility:** The current hooks report the Mac-compatible feature and family capabilities UE4 needs while forwarding supported operations to the physical iOS Metal device.
+
+### D. CoreGraphics and Audio shims
+- **Display Synchronization:** `libShim_CoreGraphics.dylib` reports display dimensions that match the AppKit shim's active Metal viewport.
+- **Audio Bridge:** `libShim_CoreAudio.dylib` and `libShim_AudioToolbox.dylib` adapt the macOS audio device and unit requests to iOS audio services.
+
+### E. Touch HUD
+- **Gameplay Input:** The AppKit shim presents the virtual gamepad and camera controls. Four selectable HUD themes, sensitivity and opacity settings, and optional button labels are persisted between launches.
 
 ---
 

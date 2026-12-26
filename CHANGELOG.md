@@ -2,6 +2,18 @@
 
 All notable changes and technical milestones for the Stray iOS compatibility project are documented in this file.
 
+## [Playable Device Build] — 2026-12-26
+
+### Added
+- Updated AppKit, Metal capability, IOKit, CoreGraphics, and libSystem shim sources to the current device-tested port.
+- Added CoreAudio and AudioToolbox compatibility shims.
+- Added a build report for tests 43–70 and updated the project status in English and Spanish.
+- Added HUD themes, touch sensitivity and opacity settings, optional button labels, and fullscreen viewport notes to the current status documentation.
+
+### Fixed
+- Corrected the published build script to compile the current seven compatibility libraries, including audio shims.
+- Replaced the old black-cat and missing-foliage blocker status with the current playable state and remaining performance and polish issues.
+
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
