@@ -64,7 +64,7 @@ xcrun -sdk "${SDK}" clang \
     -install_name @rpath/libShim_libSystem.dylib \
     -O2 -fobjc-arc -Wno-incompatible-library-redeclaration -Wno-deprecated-declarations -Wno-invalid-noreturn \
     -framework Foundation \
-    -lpthread \
+    -Wl,-reexport-lSystem \
     "${SHIMS_DIR}/libSystem.m" \
     -o "${OUTPUT_DIR}/libShim_libSystem.dylib"
 

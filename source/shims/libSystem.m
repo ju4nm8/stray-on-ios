@@ -1,31 +1,6 @@
-/*
- * Part of the Stray on iOS Compatibility Research Project.
- * Based on / extending macos-on-ios-public (https://github.com/zorrobyte/macos-on-ios-public).
- *
- * Copyright (c) 2026 Ross Fisher
- * Copyright (c) 2026 Stray on iOS Research Contributors
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- */
-
 // libSystem on iOS: path redirects, case-insensitive paths, crash-site logging.
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <dirent.h>
@@ -38,8 +13,6 @@
 #import <sys/ucontext.h>
 #import <unistd.h>
 #import <execinfo.h>
-#import <mach/mach.h>
-#import <pthread.h>
 
 // MARK: Path redirects (Info.plist SHIMPathRedirects: {"/Resources/Packages": "Documents/packages"})
 // Big game data lives in the app's Documents (pushed once, survives reinstalls) instead of
@@ -49,7 +22,16 @@
 static NSDictionary<NSString *, NSString *> *Redirects(void) {
     static NSDictionary *r;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ r = NSBundle.mainBundle.infoDictionary[@"SHIMPathRedirects"] ?: @{}; });
+    dispatch_once(&once, ^{
+        NSMutableDictionary *dict = [(NSBundle.mainBundle.infoDictionary[@"SHIMPathRedirects"] ?: @{}) mutableCopy];
+        if (!dict[@"Hk_project/Config"]) {
+            dict[@"Hk_project/Config"] = @"Documents/stray/Config";
+        }
+        if (!dict[@"Engine/Config"]) {
+            dict[@"Engine/Config"] = @"Documents/stray/EngineConfig";
+        }
+        r = [dict copy];
+    });
     return r;
 }
 
@@ -196,10 +178,53 @@ static const char *FixCase(const char *path, char *buf, size_t size) {
 static void *RealLibc(const char *name) {
     static void *h;
     if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    return dlsym(h, name);
+    void *sym = dlsym(h, name);
+    if (!sym) sym = dlsym(RTLD_DEFAULT, name);
+    return sym;
 }
 
 #define REAL(ret, name, ...) static ret (*real)(__VA_ARGS__); if (!real) real = RealLibc(name)
+#define EXPORT __attribute__((visibility("default")))
+
+EXPORT unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
+    REAL(unsigned char *, "CC_SHA256", const void *, CC_LONG, unsigned char *);
+    if (real) return real(data, len, md);
+    static unsigned char *(*real_cc)(const void *, CC_LONG, unsigned char *);
+    if (!real_cc) {
+        void *hCrypto = dlopen("/usr/lib/system/libcommonCrypto.dylib", RTLD_LAZY);
+        if (hCrypto) real_cc = (unsigned char *(*)(const void *, CC_LONG, unsigned char *))dlsym(hCrypto, "CC_SHA256");
+        if (!real_cc) real_cc = (unsigned char *(*)(const void *, CC_LONG, unsigned char *))dlsym(RTLD_DEFAULT, "CC_SHA256");
+    }
+    if (real_cc) return real_cc(data, len, md);
+    return NULL;
+}
+
+EXPORT int CC_SHA256_Init(CC_SHA256_CTX *c) {
+    REAL(int, "CC_SHA256_Init", CC_SHA256_CTX *);
+    if (real) return real(c);
+    static int (*real_init)(CC_SHA256_CTX *);
+    if (!real_init) real_init = (int (*)(CC_SHA256_CTX *))dlsym(RTLD_DEFAULT, "CC_SHA256_Init");
+    if (real_init) return real_init(c);
+    return 0;
+}
+
+EXPORT int CC_SHA256_Update(CC_SHA256_CTX *c, const void *data, CC_LONG len) {
+    REAL(int, "CC_SHA256_Update", CC_SHA256_CTX *, const void *, CC_LONG);
+    if (real) return real(c, data, len);
+    static int (*real_upd)(CC_SHA256_CTX *, const void *, CC_LONG);
+    if (!real_upd) real_upd = (int (*)(CC_SHA256_CTX *, const void *, CC_LONG))dlsym(RTLD_DEFAULT, "CC_SHA256_Update");
+    if (real_upd) return real_upd(c, data, len);
+    return 0;
+}
+
+EXPORT int CC_SHA256_Final(unsigned char *md, CC_SHA256_CTX *c) {
+    REAL(int, "CC_SHA256_Final", unsigned char *, CC_SHA256_CTX *);
+    if (real) return real(md, c);
+    static int (*real_fin)(unsigned char *, CC_SHA256_CTX *);
+    if (!real_fin) real_fin = (int (*)(unsigned char *, CC_SHA256_CTX *))dlsym(RTLD_DEFAULT, "CC_SHA256_Final");
+    if (real_fin) return real_fin(md, c);
+    return 0;
+}
 
 // First 1000 distinct paths the app looks for and doesn't find (where does it expect its data?).
 static void LogMissing(const char *call, const char *path, int r) {
@@ -268,72 +293,6 @@ EXPORT int access(const char *path, int m) {
     errno = e;
     LogMissing("access", path, r);
     return r;
-}
-// Case-insensitive resolution for any absolute path (the read-only bundle included, which
-// FixCase's data-container prefix check excludes). POSIX only (real access/opendir), so it is
-// safe inside the dlopen interposer. Only walks when the exact path does not exist.
-static const char *FixCaseAbs(const char *path, char *buf, size_t size) {
-    static int (*realAccess)(const char *, int);
-    if (!realAccess) realAccess = RealLibc("access");
-    if (realAccess(path, F_OK) == 0) return path;
-    static DIR *(*realOpendir)(const char *);
-    if (!realOpendir) realOpendir = RealLibc("opendir");
-    char out[PATH_MAX];
-    out[0] = '\0';
-    const char *rest = path;
-    while (*rest == '/') rest++;
-    while (*rest) {
-        const char *slash = strchr(rest, '/');
-        size_t len = slash ? (size_t)(slash - rest) : strlen(rest);
-        char comp[NAME_MAX + 1];
-        snprintf(comp, sizeof comp, "%.*s", (int)len, rest);
-        char probe[PATH_MAX];
-        snprintf(probe, sizeof probe, "%s/%s", out, comp);
-        if (realAccess(probe, F_OK) != 0) {
-            DIR *d = realOpendir(out);
-            struct dirent *e;
-            while (d && (e = readdir(d))) if (!strcasecmp(e->d_name, comp)) { strlcpy(comp, e->d_name, sizeof comp); break; }
-            if (d) closedir(d);
-        }
-        strlcat(out, "/", sizeof out);
-        strlcat(out, comp, sizeof out);
-        rest += len;
-        while (*rest == '/') rest++;
-    }
-    strlcpy(buf, out, size);
-    return buf;
-}
-// dyld resolves dlopen paths case-sensitively on iOS (its lookup bypasses the hooked open/stat).
-// Mac binaries rely on case-insensitive resolution: UE asks for "libAPEXFramework.dylib" but the
-// file ships as "libApexFramework.dylib", so InitGamePhys fails and PreInit exits. Apply the same
-// case fallback used for open/stat, but only when the exact path fails to load.
-EXPORT void *dlopen(const char *path, int mode) {
-    static void *(*real_dlopen)(const char *, int);
-    if (!real_dlopen) {
-        void *p = dlsym(RTLD_DEFAULT, "dlopen");
-        if (p == (void *)dlopen) p = dlsym(RTLD_NEXT, "dlopen");
-        real_dlopen = (void *(*)(const char *, int))p;
-    }
-    if (!real_dlopen) return NULL;
-    static _Thread_local int inside;
-    if (inside || !path) return real_dlopen(path, mode);
-    inside = 1;
-    void *h = real_dlopen(path, mode);
-    if (!h) {
-        char abs[PATH_MAX];
-        const char *base = path;
-        if (path[0] != '/') {
-            char cwd[PATH_MAX];
-            if (getcwd(cwd, sizeof cwd) && AbsoluteNormalized(cwd, path, abs, sizeof abs)) base = abs;
-        }
-        if (base[0] == '/') {
-            char fixed[PATH_MAX];
-            const char *f = FixCaseAbs(base, fixed, sizeof fixed);
-            if (f != base) h = real_dlopen(f, mode);
-        }
-    }
-    inside = 0;
-    return h;
 }
 EXPORT DIR *opendir(const char *path) { REAL(DIR *, "opendir", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
 EXPORT int mkdir(const char *path, mode_t m) { REAL(int, "mkdir", const char *, mode_t); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), m); }
@@ -679,211 +638,4 @@ EXPORT void (*signal(int sig, void (*h)(int)))(int) {
     act.sa_handler = h;
     sigemptyset(&act.sa_mask);
     return sigaction(sig, &act, &old) == 0 ? old.sa_handler : SIG_ERR;
-}
-
-// MARK: diagnostics (ShimTrace). Every 200 us, samples UE's RHI and exit globals (link addresses from
-// nm of Stray-Mac-Shipping). On each change it logs every thread's call stack as link-time addresses
-// (pc - slide). A thread is suspended only while its registers and frame records are copied.
-struct ShimTraceState {
-    uint8_t reqExit, rhiInit, metalInit, appleMetal, critErr;
-    int32_t featLevel, maxShaderPlatform;
-    void *dynRHI;
-    uint16_t errHist0;
-};
-
-static int ShimTraceDumps;
-static mach_port_t ShimTraceGameThread = MACH_PORT_NULL;
-static int ShimTraceSamplesPrinted;
-static int ShimTraceProbed;
-#define ShimTraceKeep 2000
-static uint64_t ShimTraceSamples[ShimTraceKeep][6];
-static int ShimTraceSampleCount;
-
-// Link-time range of GuardedMain (its return addresses identify the game thread).
-static BOOL ShimTraceInGuardedMain(const uint64_t *f, int n, uintptr_t slide) {
-    for (int k = 0; k < n; k++) {
-        uint64_t a = f[k] - slide;
-        if (a >= 0x10066a598ULL && a < 0x10066c7b8ULL) return YES;
-    }
-    return NO;
-}
-
-static void ShimTraceDump(uintptr_t slide, const struct ShimTraceState *s) {
-    enum { kThreads = 128, kFrames = 24 };
-    static uint64_t frames[kThreads][kFrames];
-    static int counts[kThreads];
-    thread_act_array_t threads = NULL;
-    mach_msg_type_number_t total = 0;
-    if (task_threads(mach_task_self(), &threads, &total) != KERN_SUCCESS) return;
-    mach_msg_type_number_t count = total < kThreads ? total : kThreads;
-    mach_port_t me = mach_thread_self();
-    for (mach_msg_type_number_t i = 0; i < count; i++) {
-        counts[i] = 0;
-        if (threads[i] == me || thread_suspend(threads[i]) != KERN_SUCCESS) continue;
-        arm_thread_state64_t st;
-        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-        if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
-            frames[i][counts[i]++] = st.__pc;
-            if (st.__lr) frames[i][counts[i]++] = st.__lr;
-            uint64_t fp = st.__fp;
-            while (counts[i] < kFrames && fp && !(fp & 7)) {
-                uint64_t rec[2];
-                vm_size_t got = 0;
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof rec, (vm_address_t)rec, &got) != KERN_SUCCESS || got != sizeof rec) break;
-                if (rec[1]) frames[i][counts[i]++] = rec[1];
-                if (rec[0] <= fp) break;
-                fp = rec[0];
-            }
-        }
-        thread_resume(threads[i]);
-    }
-    for (mach_msg_type_number_t i = 0; i < total; i++) {
-        if (i < count && ShimTraceGameThread == MACH_PORT_NULL && threads[i] != me && ShimTraceInGuardedMain(frames[i], counts[i], slide)) {
-            ShimTraceGameThread = threads[i];
-            continue;
-        }
-        mach_port_deallocate(mach_task_self(), threads[i]);
-    }
-    vm_deallocate(mach_task_self(), (vm_address_t)threads, total * sizeof(thread_t));
-    mach_port_deallocate(mach_task_self(), me);
-
-    ShimTraceDumps++;
-    fprintf(stderr, "SHIM TRACE #%d reqExit=%u featLevel=%d maxShaderPlatform=%d dynRHI=%p rhiInit=%u metalInit=%u appleMetal=%u critErr=%u errHist0=0x%x threads=%u\n",
-            ShimTraceDumps, (unsigned)s->reqExit, s->featLevel, s->maxShaderPlatform, s->dynRHI, (unsigned)s->rhiInit,
-            (unsigned)s->metalInit, (unsigned)s->appleMetal, (unsigned)s->critErr, (unsigned)s->errHist0, (unsigned)total);
-    for (mach_msg_type_number_t i = 0; i < count; i++) {
-        if (!counts[i]) continue;
-        fprintf(stderr, "SHIM TRACE #%d thread %u:", ShimTraceDumps, (unsigned)i);
-        for (int k = 0; k < counts[i]; k++) fprintf(stderr, " %llx", (unsigned long long)(frames[i][k] - slide));
-        fprintf(stderr, "\n");
-    }
-    fflush(stderr);
-}
-
-static void ShimTraceSample(uintptr_t slide) {
-    arm_thread_state64_t st;
-    mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-    uint64_t pcs[6] = {0};
-    int n = 0;
-    if (thread_suspend(ShimTraceGameThread) != KERN_SUCCESS) return;
-    if (thread_get_state(ShimTraceGameThread, ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
-        pcs[n++] = st.__pc;
-        uint64_t fp = st.__fp;
-        while (n < 6 && fp && !(fp & 7)) {
-            uint64_t rec[2];
-            vm_size_t got = 0;
-            if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof rec, (vm_address_t)rec, &got) != KERN_SUCCESS || got != sizeof rec) break;
-            pcs[n++] = rec[1];
-            if (rec[0] <= fp) break;
-            fp = rec[0];
-        }
-    }
-    thread_resume(ShimTraceGameThread);
-    memcpy(ShimTraceSamples[ShimTraceSampleCount % ShimTraceKeep], pcs, sizeof pcs);
-    ShimTraceSampleCount++;
-}
-
-static void ShimTracePrintSamples(uintptr_t slide) {
-    int kept = ShimTraceSampleCount < 400 ? ShimTraceSampleCount : 400;
-    int first = ShimTraceSampleCount - kept;
-    fprintf(stderr, "SHIM SAMPLES total=%d kept=%d (oldest first; link addresses, pc then return addresses)\n", ShimTraceSampleCount, kept);
-    for (int k = 0; k < kept; k++) {
-        uint64_t *s = ShimTraceSamples[(first + k) % ShimTraceKeep];
-        fprintf(stderr, "SHIM S%d:", first + k);
-        for (int j = 0; j < 6 && s[j]; j++) fprintf(stderr, " %llx", (unsigned long long)(s[j] - slide));
-        fprintf(stderr, "\n");
-    }
-    fflush(stderr);
-}
-
-typedef void *(*ShimUEGetDllHandleFn)(const unichar *);
-
-static void ShimProbePhysX(void) {
-    char cwd[PATH_MAX] = {0};
-    fprintf(stderr, "SHIM PROBE cwd=%s\n", getcwd(cwd, sizeof cwd) ? cwd : "?");
-    fprintf(stderr, "SHIM PROBE dlsym dlopen RTLD_DEFAULT=%p RTLD_NEXT=%p self=%p\n", dlsym(RTLD_DEFAULT, "dlopen"), dlsym(RTLD_NEXT, "dlopen"), (void *)dlopen);
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
-    volatile int64_t *ver = (volatile int64_t *)(slide + 0x10520c590ULL);
-    fprintf(stderr, "SHIM PROBE GMacAppInfo OS version = %lld.%lld.%lld\n", (long long)ver[0], (long long)ver[1], (long long)ver[2]);
-    ShimUEGetDllHandleFn ueGetDllHandle = (ShimUEGetDllHandleFn)(slide + 0x10136eacc);
-    NSArray *ueLibs = @[@"libPxFoundation", @"libPhysX3Common", @"libPxPvdSDK", @"libPhysX3", @"libPhysX3Cooking", @"libAPEXFramework", @"libAPEX_Legacy", @"libAPEX_Clothing"];
-    for (NSString *name in ueLibs) {
-        NSString *p = [@"../../../Engine/Binaries/ThirdParty/PhysX3/Mac/" stringByAppendingFormat:@"%@.dylib", name];
-        unichar buf[256] = {0};
-        [p getCharacters:buf range:NSMakeRange(0, MIN(p.length, 255))];
-        void *h = ueGetDllHandle(buf);
-        fprintf(stderr, "SHIM PROBE UE GetDllHandle %s -> %p\n", p.UTF8String, h);
-    }
-    fflush(stderr);
-    NSArray *libs = @[@"libPxFoundation.dylib", @"libPhysX3Common.dylib", @"libPxPvdSDK.dylib", @"libPhysX3.dylib", @"libPhysX3Cooking.dylib"];
-    NSString *rel = @"../../../Engine/Binaries/ThirdParty/PhysX3/Mac";
-    for (NSString *lib in libs) {
-        NSString *p = [rel stringByAppendingPathComponent:lib];
-        void *h = dlopen(p.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
-        fprintf(stderr, "SHIM PROBE rel dlopen %s -> %s\n", p.UTF8String, h ? "OK" : dlerror());
-    }
-    NSString *base = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/UE4/Engine/Binaries/ThirdParty/PhysX3/Mac"];
-    for (NSString *lib in libs) {
-        NSString *p = [base stringByAppendingPathComponent:lib];
-        void *h = dlopen(p.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
-        fprintf(stderr, "SHIM PROBE abs dlopen %s -> %s\n", lib.UTF8String, h ? "OK" : dlerror());
-    }
-    void *hc = dlopen("../../../Engine/Binaries/ThirdParty/PhysX3/Mac/libAPEXFramework.dylib", RTLD_LAZY | RTLD_LOCAL);
-    fprintf(stderr, "SHIM PROBE dlopen UPPERCASE libAPEXFramework rel -> %s\n", hc ? "OK" : dlerror());
-    void *he = dlopen("../../../Engine/Binaries/ThirdParty/PhysX3/Mac/libApexFramework.dylib", RTLD_LAZY | RTLD_LOCAL);
-    fprintf(stderr, "SHIM PROBE dlopen exactcase libApexFramework rel -> %s\n", he ? "OK" : dlerror());
-    fflush(stderr);
-}
-
-static void *ShimTraceLoop(void *arg) {
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
-    volatile uint8_t *reqExit = (volatile uint8_t *)(slide + 0x1053c5717ULL);
-    volatile int32_t *featLevel = (volatile int32_t *)(slide + 0x10507737cULL);
-    volatile int32_t *maxShaderPlatform = (volatile int32_t *)(slide + 0x1053eceb0ULL);
-    void *volatile *dynRHI = (void *volatile *)(slide + 0x1053ec758ULL);
-    volatile uint8_t *rhiInit = (volatile uint8_t *)(slide + 0x1053efb44ULL);
-    volatile uint8_t *metalInit = (volatile uint8_t *)(slide + 0x1053431c0ULL);
-    volatile uint8_t *appleMetal = (volatile uint8_t *)(slide + 0x105077378ULL);
-    volatile uint8_t *critErr = (volatile uint8_t *)(slide + 0x1053c570fULL);
-    volatile uint16_t *errHist = (volatile uint16_t *)(slide + 0x1053bb648ULL);
-    fprintf(stderr, "SHIM TRACE armed: slide=0x%lx\n", (unsigned long)slide);
-    struct ShimTraceState prev, cur;
-    memset(&prev, 0, sizeof prev);
-    int have = 0;
-    for (;;) {
-        memset(&cur, 0, sizeof cur);
-        cur.reqExit = *reqExit;
-        cur.featLevel = *featLevel;
-        cur.maxShaderPlatform = *maxShaderPlatform;
-        cur.dynRHI = *dynRHI;
-        cur.rhiInit = *rhiInit;
-        cur.metalInit = *metalInit;
-        cur.appleMetal = *appleMetal;
-        cur.critErr = *critErr;
-        cur.errHist0 = *errHist;
-        if (ShimTraceGameThread != MACH_PORT_NULL && !ShimTraceProbed) {
-            ShimTraceProbed = 1;
-            ShimProbePhysX();
-        }
-        if (ShimTraceGameThread != MACH_PORT_NULL && !ShimTraceSamplesPrinted) {
-            if (cur.reqExit) {
-                ShimTracePrintSamples(slide);
-                ShimTraceSamplesPrinted = 1;
-            } else {
-                ShimTraceSample(slide);
-            }
-        }
-        if (!have || memcmp(&cur, &prev, sizeof cur) != 0) {
-            if (ShimTraceDumps < 300) ShimTraceDump(slide, &cur);
-            prev = cur;
-            have = 1;
-        }
-        usleep(ShimTraceGameThread != MACH_PORT_NULL ? 20 : 200);
-    }
-    return NULL;
-}
-
-__attribute__((constructor)) static void ShimTraceInit(void) {
-    pthread_t t;
-    if (pthread_create(&t, NULL, ShimTraceLoop, NULL) == 0) pthread_detach(t);
 }
