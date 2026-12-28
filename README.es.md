@@ -1,10 +1,36 @@
-# Stray en iOS — Investigación de Compatibilidad Técnica
+# Stray en iOS
 
-> **Estado actual del proyecto (diciembre de 2026 — Test 93):** **Stray está prácticamente listo para jugar en iPhone 17 Pro Max (A19 Pro).** El ejecutable macOS ARM64 corre en **2K pantalla completa (`1912×880`, 19.5:9)** usando **`Metal4FX` (`BRNetV3`)** nativo (`1282×590 → 1912×880`) + **`MTLFXFrameInterpolator` `2X`** opcional por hardware (estable sin crashes en `test93`), alcanzando **56–64 FPS** (`36–45+` nativos en zonas densas, `60` en menús/túneles), con audio, guardados, `GFur=8`, persistencia real de ajustes gráficos y HUD táctil con 4 temas. Consulta el [estado del proyecto](PROJECT_STATUS.md) y el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md).
+[![Última Release](https://img.shields.io/github/v/release/ju4nm8/stray-on-ios?label=Descargar%20Patcher&color=ff8800)](https://github.com/ju4nm8/stray-on-ios/releases/latest)
+[![iOS Shims CI](https://github.com/ju4nm8/stray-on-ios/actions/workflows/ios-build.yml/badge.svg)](https://github.com/ju4nm8/stray-on-ios/actions/workflows/ios-build.yml)
 
-Este repositorio documenta un port experimental de compatibilidad. No distribuye ejecutables del juego ni assets propietarios.
+**Juega tu propia copia legal de macOS de *Stray* (UE4 4.27.2) en iPhone** a **2K pantalla completa (`1912×880`, 19.5:9)** con **`Metal4FX` (`BRNetV3`)** nativo, **`MTLFXFrameInterpolator` `2X`** opcional por hardware (iOS 27+), audio completo, guardados, ajustes gráficos persistentes y **HUD táctil con 4 temas** (auto-oculta al conectar mando físico).
 
-[In English](README.md) · [Estado del Proyecto](PROJECT_STATUS.md) · [Hoja de Ruta](ROADMAP.md) · [Ayuda Técnica y Reddit](community/REDDIT_TECHNICAL_HELP.md) · [Arquitectura](docs/ARCHITECTURE.md)
+> **Estado actual (`v1.0.1` / `test93`):** Listo para jugar en **iPhone 17 Pro Max (A19 Pro)** a **56–64 FPS** (`native=44–61 + fg=1–13`, `0` crashes). No se distribuyen archivos del juego, assets ni certificados.
+
+[In English](README.md) · [**Descargar Última Release**](https://github.com/ju4nm8/stray-on-ios/releases/latest) · [Estado del Proyecto](PROJECT_STATUS.md) · [Informe en Dispositivo](docs/PLAYABLE_BUILD_STATUS.md) · [Hoja de Ruta](ROADMAP.md) · [Arquitectura](docs/ARCHITECTURE.md)
+
+---
+
+## Inicio Rápido (Descargar y Jugar)
+
+### Requisitos
+- Tu propia copia **legal de macOS ARM64 de `Stray.app`**
+- Un Mac con **Xcode** (SDK `iphoneos`) y un certificado **Apple Development**
+- Un **iPhone** (ARM64, iOS 17+; **iPhone 17 Pro Max / A19 Pro** recomendado para `Metal4FX` y Frame Gen `2X`)
+- Recomendado: perfil con `com.apple.developer.kernel.increased-memory-limit` para capítulos grandes (ver [`configs/entitlements.template.plist`](configs/entitlements.template.plist))
+
+### 4 Pasos
+1. **Convierte tu `Stray.app` de macOS a layout iOS** usando [`macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public):
+   ```bash
+   git clone https://github.com/zorrobyte/macos-on-ios-public.git
+   python3 macos-on-ios-public/scripts/convert_app.py "/ruta/a/Stray.app" ./Stray-iOS.app com.ejemplo.strayios
+   ```
+2. **Descarga [`Stray-on-iOS-Patcher-v1.0.1.zip`](https://github.com/ju4nm8/stray-on-ios/releases/latest)** y descomprímelo.
+3. **Haz doble clic en `StrayIOSPatcher.app`** (funciona desde cualquier carpeta): elige tu `Stray-iOS.app` convertido, selecciona tu certificado `Apple Development`, `entitlements.plist` opcional y tu iPhone conectado en los desplegables.
+   - *(O por terminal: `./scripts/install_stray_ios.sh --app ./Stray-iOS.app --patch-binary --sign "Apple Development: ..." --deploy --device "<UDID>"`.)*
+4. **Ábrelo en el iPhone** y disfruta. En **`⚙`** (arriba a la derecha) ajustas tema del HUD, sensibilidad, etiquetas, Metal HUD y **`FRAME GEN: OFF (NATIVO)` ↔ `2X (A19)`**.
+
+> **Tip (Metal HUD):** Si el HUD de Metal de Apple sigue visible aunque pongas `METAL HUD: OFF` en `⚙`, apaga el ajuste global en **Ajustes → Desarrollador → Mostrar HUD de gráficos**.
 
 ---
 
