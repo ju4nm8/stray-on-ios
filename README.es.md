@@ -1,61 +1,48 @@
-# Stray en iOS
+<p align="center">
+  <img src="assets/banner.png" alt="stray on iOS" width="100%">
+</p>
 
-[![Descargar](https://img.shields.io/github/v/release/ju4nm8/stray-on-ios?label=descargar&color=ff8800)](https://github.com/ju4nm8/stray-on-ios/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/ju4nm8/stray-on-ios/ios-build.yml?branch=main&label=shims)](https://github.com/ju4nm8/stray-on-ios/actions/workflows/ios-build.yml)
+<p align="center">
+  <a href="https://github.com/ju4nm8/stray-on-ios/releases/latest"><strong>Descargar v1.0.2</strong></a>
+  &nbsp;·&nbsp;
+  <a href="README.md">English</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/ju4nm8/stray-ios-research">Investigación y Logs</a>
+</p>
 
-Corre la versión de macOS ARM64 de *Stray* en un iPhone usando una capa de shims y un parcheador pequeño para Mac.
+Una capa de shims y un parcheador nativo para Mac que permiten correr la versión macOS ARM64 de *Stray* en un iPhone. Necesitas tener *Stray* en macOS — aquí no se incluye nada del juego.
 
-No incluye el juego — necesitas tener *Stray* para macOS.
+Probado en un iPhone 17 Pro Max (A19 Pro, iOS 27.4). Corre a **56–64 FPS** en **1912×880** pantalla completa usando **Metal4FX** nativo de Apple (1282×590 internos) y **MetalFX Frame Gen 2X** opcional. El audio, los guardados, el pelaje (`GFur` limitado a 8 capas), la vegetación, la iluminación, el agua y los ajustes gráficos funcionan, y el HUD táctil trae 4 temas (se oculta solo al conectar un mando).
 
-[English](README.md) · [Última Release](https://github.com/ju4nm8/stray-on-ios/releases/latest) · [Changelog](CHANGELOG.md) · [Investigación y Logs](https://github.com/ju4nm8/stray-ios-research)
+## Instalación
 
----
+Necesitas un Mac con Xcode (SDK de iOS), un certificado Apple Development y un iPhone con iOS 17+ (recomendado A19 Pro para Metal4FX y Frame Gen). Un perfil con `increased-memory-limit` evita cierres por memoria en capítulos grandes — mira [`configs/entitlements.template.plist`](configs/entitlements.template.plist).
 
-## Qué funciona
-
-Probado en un iPhone 17 Pro Max (A19 Pro):
-
-- **1912×880** en pantalla completa con **Metal4FX** nativo de Apple (1282×590 internos).
-- **MetalFX Frame Gen 2X** opcional en iOS 27+ (**56–64 FPS** en juego; ~36–45+ FPS nativos en zonas pesadas, 60 FPS en menús y túneles).
-- Audio completo, partidas guardadas, pelo del gato (`GFur` limitado a 8 capas), vegetación, iluminación, agua y sombras.
-- Los ajustes gráficos dentro del juego se guardan bien.
-- Controles táctiles con 4 temas, sensibilidad y opacidad ajustables, etiquetas opcionales y auto-ocultado cuando conectas un mando físico.
-
-## Cómo instalarlo
-
-Necesitas un Mac con Xcode (SDK de iOS), un certificado Apple Development y un iPhone con iOS 17+ (recomendado A19 Pro para Metal4FX y Frame Gen). Si tienes un perfil con `increased-memory-limit`, úsalo en el paso 3 para evitar cierres por memoria en capítulos grandes (`configs/entitlements.template.plist`).
-
-1. **Convierte tu `Stray.app` de macOS** con [`macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public):
+1. **Convierte `Stray.app` a bundle de iOS** con [macos-on-ios-public](https://github.com/zorrobyte/macos-on-ios-public):
    ```bash
    git clone https://github.com/zorrobyte/macos-on-ios-public.git
    python3 macos-on-ios-public/scripts/convert_app.py "/ruta/a/Stray.app" ./Stray-iOS.app com.ejemplo.strayios
    ```
-2. **Descarga [`Stray-on-iOS-Patcher-v1.0.1.zip`](https://github.com/ju4nm8/stray-on-ios/releases/latest)** y descomprímelo.
-3. **Abre `StrayIOSPatcher.app`** (funciona desde cualquier carpeta). Te pide tu `Stray-iOS.app` convertido y te deja elegir el certificado, un `entitlements.plist` opcional y tu iPhone conectado desde listas desplegables.
-   - Si prefieres la terminal:
-     ```bash
-     ./scripts/install_stray_ios.sh \
-       --app ./Stray-iOS.app \
-       --patch-binary \
-       --sign "Apple Development: Tu Nombre (TEAMID)" \
-       --entitlements /ruta/a/entitlements.plist \
-       --deploy --device "<UDID>"
-     ```
-4. **Ábrelo en el iPhone.** Toca **`⚙`** arriba a la derecha para cambiar el tema del HUD, sensibilidad, etiquetas, Metal HUD o activar/desactivar Frame Gen (`OFF` / `2X`).
+2. **Descarga [`Stray-on-iOS-Patcher-v1.0.2.zip`](https://github.com/ju4nm8/stray-on-ios/releases/latest)** y abre **`StrayIOSPatcher.app`** (trae todo dentro, así que puedes dejarla en cualquier carpeta).
+3. **Arrastra `Stray-iOS.app`**, elige tu certificado, tu archivo de entitlements si tienes uno y tu iPhone conectado, y pulsa **Patch, Sign & Install**.
+   *(Si prefieres la terminal: `scripts/install_stray_ios.sh --help`.)*
+
+En el iPhone, toca el engranaje (`⚙`) arriba a la derecha para cambiar el tema del HUD, sensibilidad, etiquetas, Metal HUD o activar/desactivar Frame Gen (`OFF` / `2X`).
 
 ## Known Bugs
 
-- **Cinemática de la caída del tubo a la alcantarilla (sin probar):** Al final de la zona exterior, cuando el gato cruza el tubo, la pantalla se distorsiona y cae a la alcantarilla (`Bink_InsideTheWall_Falling_ZONE.bk2`) antes de la siguiente cinemática que devuelve el control. En ese punto puede salir un cuadro negro o verse distorsionada/saltarse. La nota de arreglo queda aquí, **pero todavía no está probada ni confirmada en dispositivo**.
-- **Frame Gen 2X en iOS 27.4 beta:** En `test93` corrió bien, aunque MetalFX Frame Interpolator todavía puede dar algún fallo de GPU en transiciones de carga en betas de iOS. Si se cierra al cargar, déjalo en `OFF` desde `⚙`.
-- **Sin Frame Gen 3X ni Ray Tracing:** La API `MTLFXFrameInterpolator` de Apple solo soporta `2X`, y el ejecutable de macOS (UE4.27) trae stubs vacíos en `RHIRayTrace*`.
-- **El HUD de Metal no se oculta:** Si al poner `METAL HUD: OFF` en `⚙` sigue saliendo, apágalo en **Ajustes → Desarrollador → Mostrar HUD de gráficos** en iOS.
+- **Cinemática de la caída del tubo a la alcantarilla (sin probar):** Al final de la zona exterior, cuando el gato cruza el tubo, la pantalla se distorsiona y cae a la alcantarilla (`Bink_InsideTheWall_Falling_ZONE.bk2`) antes de la cinemática siguiente que devuelve el control. En ese punto puede salir un cuadro negro o verse distorsionada/saltarse. La nota de arreglo está documentada aquí, **pero no ha sido probada ni confirmada en dispositivo todavía**.
+- **Frame Gen 2X en iOS 27.4 beta:** En `test93` funcionó bien, aunque MetalFX Frame Interpolator todavía puede tirar algún fallo de GPU al cambiar de escena en algunas betas. Si te pasa, déjalo en `OFF` desde `⚙`.
+- **Sin Frame Gen 3X ni Ray Tracing:** `MTLFXFrameInterpolator` solo soporta `2X`, y la build macOS de UE4.27 trae stubs vacíos en `RHIRayTrace*`.
+- **El Metal HUD no se quita:** Si con `METAL HUD: OFF` en `⚙` sigue saliendo, apaga **Ajustes → Desarrollador → Mostrar HUD de gráficos** en iOS.
 
-## Qué hay en este repo
+## Estructura
 
-```
-source/shims/   Shims de compatibilidad en Obj-C (AppKit, Metal4FX, Frame Gen, Audio, IOKit, CoreGraphics, libSystem)
-scripts/        install_stray_ios.sh, compile_shims.sh, apply_binary_patches.py, convert_app.py, extract_icu.py
-configs/        Plantillas de Engine.ini, GameUserSettings.ini, Info.plist y entitlements
-```
+- `source/shims/` — Shims en Obj-C (`AppKit`, `Metal4FX`, `Frame Gen`, `CoreAudio`, `AudioToolbox`, `IOKit`, `CoreGraphics`, `libSystem`)
+- `patcher/` — Código fuente y script de compilación de la app nativa en SwiftUI (`StrayIOSPatcher.app`)
+- `scripts/` — Parcheador por terminal, compilador de shims y utilidades
+- `configs/` — Plantillas de `Engine.ini`, `GameUserSettings.ini`, `Info.plist` y entitlements
 
-Si quieres ver los logs, los crashes y cómo llegamos a hacerlo funcionar, todo el proceso está guardado en [ju4nm8/stray-ios-research](https://github.com/ju4nm8/stray-ios-research). Basado en [macos-on-ios-public](https://github.com/zorrobyte/macos-on-ios-public) de Ross Fisher (MIT).
+Si te interesa cómo se resolvieron los crashes y el detalle técnico, todo está en [ju4nm8/stray-ios-research](https://github.com/ju4nm8/stray-ios-research). Basado en [macos-on-ios-public](https://github.com/zorrobyte/macos-on-ios-public) de Ross Fisher (MIT).
