@@ -22,7 +22,7 @@ DATA_NAME = re.compile(r"^_(k[A-Z_]|NS\w*(Notification|ColorSpace|PasteboardType
 # Data symbols that are NSString/CFStringRef constants; other data stubs are zero-filled.
 STRING_CONSTANT = re.compile(r"Notification|Key|Property|Type|Name|ColorSpace|Pasteboard|RunLoopMode|Hint|kSecOID|kCFNetwork|kCGDisplay|kTIS")
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHIM_DIR = os.path.join(HERE, "..", "shim")
+SHIM_DIR = os.path.join(HERE, "shim")
 sys.path.insert(0, HERE)
 import gap  # noqa: E402
 from macho import align_string_pool
@@ -196,10 +196,10 @@ def main():
     global TMP
     ap = argparse.ArgumentParser()
     ap.add_argument("mac_app"); ap.add_argument("out_app"); ap.add_argument("bundle_id")
-    ap.add_argument("--profile", required=True)
-    ap.add_argument("--identity", default=os.environ.get("IDENTITY"), required="IDENTITY" not in os.environ,
+    ap.add_argument("--profile", default=None, required=False)
+    ap.add_argument("--identity", default=os.environ.get("IDENTITY"), required=False,
                     help='signing identity, e.g. "Apple Development: Name (ABCDE12345)" (or env IDENTITY)')
-    ap.add_argument("--team", default=os.environ.get("TEAM"), required="TEAM" not in os.environ,
+    ap.add_argument("--team", default=os.environ.get("TEAM", ""), required=False,
                     help="Apple developer Team ID (or env TEAM)")
     ap.add_argument("--exclude", action="append", default=[], help="path under Contents/ to leave out")
     ap.add_argument("--allow-network", action="store_true", help="don't block URL loading (blocked by default)")
@@ -387,18 +387,22 @@ def main():
     if a.report_memory_gb:
         plist["SHIMReportedMemoryGB"] = a.report_memory_gb
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
-    shutil.copy(a.profile, os.path.join(out, "embedded.mobileprovision"))
-    ent = os.path.join(TMP, "entitlements.plist")
-    ents = plistlib.loads(open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
-                          .replace("TEAM", a.team).replace("BID", a.bundle_id).encode())
-    ents.update({k: True for k in a.entitlement})
-    plistlib.dump(ents, open(ent, "wb"))
-    signed = [os.path.join(out, "Frameworks", f) for f in os.listdir(os.path.join(out, "Frameworks"))]
-    for m in machos + signed:
-        if os.path.abspath(m) != os.path.join(out, exe):
-            run("codesign", "-f", "-s", a.identity, m)
-    run("codesign", "-f", "-s", a.identity, "--entitlements", ent, out)
-    print(f"signed {out}")
+    if a.profile:
+        shutil.copy(a.profile, os.path.join(out, "embedded.mobileprovision"))
+    if a.identity:
+        ent = os.path.join(TMP, "entitlements.plist")
+        ents = plistlib.loads(open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
+                              .replace("TEAM", a.team or "TEAM").replace("BID", a.bundle_id).encode())
+        ents.update({k: True for k in a.entitlement})
+        plistlib.dump(ents, open(ent, "wb"))
+        signed = [os.path.join(out, "Frameworks", f) for f in os.listdir(os.path.join(out, "Frameworks"))]
+        for m in machos + signed:
+            if os.path.abspath(m) != os.path.join(out, exe):
+                run("codesign", "-f", "-s", a.identity, m)
+        run("codesign", "-f", "-s", a.identity, "--entitlements", ent, out)
+        print(f"signed {out}")
+    else:
+        print(f"converted (unsigned) {out}")
 
 
 if __name__ == "__main__":

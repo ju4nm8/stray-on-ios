@@ -10,23 +10,31 @@ struct DeviceInfo: Identifiable, Hashable {
 }
 
 final class PatcherViewModel: ObservableObject {
+    @Published var isSpanish: Bool = {
+        let lang = Locale.preferredLanguages.first ?? "en"
+        return lang.lowercased().hasPrefix("es")
+    }()
     @Published var appPath: String = ""
+    @Published var bundleID: String = "com.strayonios.game"
     @Published var appState: AppState = .empty
     @Published var identities: [String] = []
     @Published var selectedIdentity: String = ""
-    @Published var entitlementsPath: String = ""
+    @Published var profileOrEntPath: String = ""
     @Published var devices: [DeviceInfo] = []
     @Published var selectedDeviceUDID: String = ""
     @Published var applyBinaryPatches: Bool = true
     @Published var isRunning: Bool = false
+    @Published var currentStage: String = ""
     @Published var logText: String = ""
     @Published var showLog: Bool = false
     @Published var resultState: ResultState = .idle
 
+    let isDemoPreview: Bool
+
     enum AppState: Equatable {
         case empty
-        case ready
-        case rawMacOS
+        case readyConverted
+        case readyRawMacOS
         case invalid(String)
     }
 
@@ -36,30 +44,58 @@ final class PatcherViewModel: ObservableObject {
         case failure(String)
     }
 
-    private let amber = Color(red: 1.0, green: 0.55, blue: 0.10)
-
     init() {
-        refreshEnvironment()
+        let env = ProcessInfo.processInfo.environment
+        self.isDemoPreview = (env["STRAY_DEMO_PREVIEW"] == "1")
+        if let forceLang = env["STRAY_DEMO_LANG"] {
+            self.isSpanish = (forceLang.lowercased() == "es")
+        }
+        if isDemoPreview {
+            self.appPath = "/Applications/Stray.app"
+            self.appState = .readyRawMacOS
+            let demoCert = "Apple Development: Alex Rivera (9X4K2M8P1Q)"
+            self.identities = [demoCert]
+            self.selectedIdentity = demoCert
+            self.profileOrEntPath = "/Users/alex/Profiles/stray_increased_memory.mobileprovision"
+            let demoDev = DeviceInfo(id: "DEMO-UDID", name: "iPhone 17 Pro Max", state: "connected")
+            self.devices = [demoDev]
+            self.selectedDeviceUDID = demoDev.id
+        } else {
+            refreshEnvironment()
+        }
     }
 
-    var buttonTitle: String {
-        if isRunning { return "Working…" }
-        if selectedIdentity.isEmpty { return "Patch & Build Shims" }
-        if selectedDeviceUDID.isEmpty { return "Patch, Build & Sign" }
-        return "Patch, Sign & Install"
+    func t(_ en: String, _ es: String) -> String {
+        isSpanish ? es : en
     }
 
     var canRun: Bool {
-        !isRunning && appState == .ready
+        !isRunning && (appState == .readyConverted || appState == .readyRawMacOS)
     }
 
-    var convertCommand: String {
-        let src = appPath.isEmpty ? "/path/to/Stray.app" : appPath
-        return "python3 macos-on-ios-public/scripts/convert_app.py \"\(src)\" ./Stray-iOS.app com.example.strayios"
+    var buttonTitle: String {
+        if isRunning {
+            return currentStage.isEmpty ? t("Working…", "Procesando…") : currentStage
+        }
+        let needsConvert = (appState == .readyRawMacOS)
+        if selectedIdentity.isEmpty {
+            return needsConvert
+                ? t("Convert & Patch Bundle", "Convertir y parchear app")
+                : t("Patch & Compile Shims", "Parchear y compilar shims")
+        }
+        if selectedDeviceUDID.isEmpty {
+            return needsConvert
+                ? t("Convert, Patch & Sign", "Convertir, parchear y firmar")
+                : t("Patch & Sign Bundle", "Parchear y firmar app")
+        }
+        return needsConvert
+            ? t("Convert, Sign & Install on iPhone", "Convertir, firmar e instalar en iPhone")
+            : t("Patch, Sign & Install on iPhone", "Parchear, firmar e instalar en iPhone")
     }
 
     func validateApp(path: String) {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/$", with: "", options: .regularExpression)
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
         appPath = trimmed
         resultState = .idle
         let fm = FileManager.default
@@ -68,17 +104,18 @@ final class PatcherViewModel: ObservableObject {
             return
         }
         if fm.fileExists(atPath: trimmed + "/Stray-Mac-Shipping") {
-            appState = .ready
+            appState = .readyConverted
         } else if fm.fileExists(atPath: trimmed + "/Contents/MacOS/Stray-Mac-Shipping") {
-            appState = .rawMacOS
+            appState = .readyRawMacOS
         } else {
-            appState = .invalid("No Stray-Mac-Shipping found inside that folder.")
+            appState = .invalid(t("Stray-Mac-Shipping was not found inside that bundle.",
+                                  "No se encontró Stray-Mac-Shipping dentro de esa carpeta."))
         }
     }
 
     func chooseApp() {
         let panel = NSOpenPanel()
-        panel.title = "Select your converted Stray.app"
+        panel.title = t("Select Stray.app (macOS or converted iOS)", "Selecciona Stray.app (macOS o ya convertido)")
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
@@ -89,15 +126,14 @@ final class PatcherViewModel: ObservableObject {
         }
     }
 
-    func chooseEntitlements() {
+    func chooseProfileOrEntitlements() {
         let panel = NSOpenPanel()
-        panel.title = "Select entitlements.plist"
+        panel.title = t("Select .mobileprovision or entitlements.plist", "Selecciona .mobileprovision o entitlements.plist")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.propertyList]
         if panel.runModal() == .OK, let url = panel.url {
-            entitlementsPath = url.path
+            profileOrEntPath = url.path
         }
     }
 
@@ -107,6 +143,7 @@ final class PatcherViewModel: ObservableObject {
     }
 
     func refreshEnvironment() {
+        guard !isDemoPreview else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let foundIds = Self.detectSigningIdentities()
             let foundDevs = Self.detectConnectedDevices()
@@ -194,22 +231,39 @@ final class PatcherViewModel: ObservableObject {
         return nil
     }
 
+    private func parseStage(from chunk: String) {
+        for line in chunk.split(separator: "\n") {
+            let s = String(line)
+            if let range = s.range(of: "=== STAGE: ") {
+                let tail = s[range.upperBound...].replacingOccurrences(of: " ===", with: "")
+                currentStage = tail
+            }
+        }
+    }
+
     func runPatch() {
-        guard canRun else { return }
+        guard canRun, !isDemoPreview else { return }
         guard let scriptPath = locateScript() else {
-            resultState = .failure("Missing embedded scripts/install_stray_ios.sh.")
+            resultState = .failure(t("Embedded install_stray_ios.sh not found.", "No se encontró install_stray_ios.sh interno."))
             return
         }
 
         isRunning = true
-        showLog = true
         resultState = .idle
+        currentStage = t("Starting…", "Iniciando…")
         logText = ""
 
-        var args = [scriptPath, "--app", appPath]
+        let cleanBID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var args = [scriptPath, "--app", appPath, "--bundle-id", cleanBID.isEmpty ? "com.strayonios.game" : cleanBID]
         if applyBinaryPatches { args.append("--patch-binary") }
         if !selectedIdentity.isEmpty { args.append(contentsOf: ["--sign", selectedIdentity]) }
-        if !entitlementsPath.isEmpty { args.append(contentsOf: ["--entitlements", entitlementsPath]) }
+        if !profileOrEntPath.isEmpty {
+            if profileOrEntPath.lowercased().hasSuffix(".mobileprovision") {
+                args.append(contentsOf: ["--profile", profileOrEntPath])
+            } else {
+                args.append(contentsOf: ["--entitlements", profileOrEntPath])
+            }
+        }
         if !selectedIdentity.isEmpty && !selectedDeviceUDID.isEmpty {
             args.append(contentsOf: ["--deploy", "--device", selectedDeviceUDID])
         }
@@ -233,6 +287,7 @@ final class PatcherViewModel: ObservableObject {
                 guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
                 DispatchQueue.main.async {
                     self.logText.append(chunk)
+                    self.parseStage(from: chunk)
                 }
             }
 
@@ -243,19 +298,25 @@ final class PatcherViewModel: ObservableObject {
                 let code = proc.terminationStatus
                 DispatchQueue.main.async {
                     self.isRunning = false
+                    self.currentStage = ""
                     if code == 0 {
-                        let msg = !self.selectedDeviceUDID.isEmpty && !self.selectedIdentity.isEmpty
-                            ? "Installed on your iPhone. Open Stray and tap the gear icon to tweak HUD & Frame Gen."
-                            : "Done! Exit code 0."
+                        let msg = (!self.selectedDeviceUDID.isEmpty && !self.selectedIdentity.isEmpty)
+                            ? self.t("Installed on your iPhone! Open Stray and tap ⚙ to customize HUD & Frame Gen.",
+                                     "¡Instalado en tu iPhone! Abre Stray y toca ⚙ para ajustar el HUD y Frame Gen.")
+                            : self.t("Finished cleanly — bundle is ready.", "Proceso completado — la app está lista.")
                         self.resultState = .success(msg)
                     } else {
-                        self.resultState = .failure("Exited with code \(code). Check the log below for details.")
+                        self.showLog = true
+                        self.resultState = .failure(self.t("Failed (code \(code)). See the log below.",
+                                                           "Falló (código \(code)). Revisa el log abajo."))
                     }
                 }
             } catch {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 DispatchQueue.main.async {
                     self.isRunning = false
+                    self.currentStage = ""
+                    self.showLog = true
                     self.resultState = .failure(error.localizedDescription)
                 }
             }
@@ -263,14 +324,68 @@ final class PatcherViewModel: ObservableObject {
     }
 }
 
+struct StepBadge: View {
+    let number: String
+    let title: String
+    let amber: Color
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(number)
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .foregroundColor(.black)
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(amber))
+            Text(title.uppercased())
+                .font(.system(size: 10.5, weight: .semibold))
+                .tracking(0.9)
+                .foregroundColor(.white.opacity(0.55))
+        }
+    }
+}
+
+struct AmberCheckbox: View {
+    @Binding var isOn: Bool
+    let label: String
+    let amber: Color
+
+    var body: some View {
+        Button(action: { isOn.toggle() }) {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5)
+                        .fill(isOn ? amber : Color.white.opacity(0.06))
+                        .frame(width: 16, height: 16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4.5)
+                                .stroke(isOn ? amber : Color.white.opacity(0.22), lineWidth: 1)
+                        )
+                    if isOn {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.black)
+                    }
+                }
+                Text(label)
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.86))
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var vm = PatcherViewModel()
     @State private var isDropTargeted = false
 
-    private let bg = Color(red: 0.055, green: 0.067, blue: 0.088)
-    private let card = Color(red: 0.095, green: 0.112, blue: 0.142)
-    private let stroke = Color.white.opacity(0.08)
-    private let amber = Color(red: 1.0, green: 0.54, blue: 0.10)
+    private let bg = Color(red: 0.051, green: 0.061, blue: 0.078)
+    private let card = Color(red: 0.088, green: 0.104, blue: 0.132)
+    private let stroke = Color.white.opacity(0.085)
+    private let amber = Color(red: 1.0, green: 0.55, blue: 0.11)
+    private let labelColWidth: CGFloat = 122
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -278,241 +393,352 @@ struct ContentView: View {
             HStack(alignment: .center, spacing: 10) {
                 Circle()
                     .fill(amber)
-                    .frame(width: 10, height: 10)
-                    .shadow(color: amber.opacity(0.75), radius: 6)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: amber.opacity(0.85), radius: 6)
                 Text("stray on iOS")
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .font(.system(size: 21, weight: .semibold, design: .rounded))
                     .foregroundColor(.white)
+                Text("patcher")
+                    .font(.system(size: 21, weight: .light, design: .rounded))
+                    .foregroundColor(.white.opacity(0.42))
+
                 Spacer()
-                Text("v1.0.2")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+
+                // Bilingual toggle
+                HStack(spacing: 2) {
+                    langButton("ES", active: vm.isSpanish) { vm.isSpanish = true }
+                    langButton("EN", active: !vm.isSpanish) { vm.isSpanish = false }
+                }
+                .padding(2)
+                .background(Color.white.opacity(0.06))
+                .clipShape(Capsule())
+
+                Text("v1.0.3")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(amber)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
                     .background(amber.opacity(0.14))
+                    .overlay(Capsule().stroke(amber.opacity(0.28), lineWidth: 0.8))
                     .clipShape(Capsule())
             }
 
-            // 1. App Drop Card
-            VStack(alignment: .leading, spacing: 8) {
-                Text("CONVERTED STRAY.APP")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundColor(.white.opacity(0.45))
+                // STEP 1: Game bundle
+                VStack(alignment: .leading, spacing: 9) {
+                    StepBadge(
+                        number: "1",
+                        title: vm.t("Game Copy (macOS or converted)", "Tu copia de Stray (macOS o convertida)"),
+                        amber: amber
+                    )
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if vm.appPath.isEmpty {
-                            Text("Drop Stray-iOS.app here")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.9))
-                            Text("Or pick the converted iOS bundle from Finder.")
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(amber.opacity(0.13))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: vm.appPath.isEmpty ? "arrow.down.doc.fill" : "shippingbox.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundColor(amber)
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                if vm.appPath.isEmpty {
+                                    Text(vm.t("Drop Stray.app here", "Arrastra tu Stray.app aquí"))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.94))
+                                    Text(vm.t("Works directly with your Steam / Mac App Store copy, or an already converted bundle.",
+                                              "Acepta directo tu copia de Steam / Mac App Store o un bundle ya convertido."))
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.white.opacity(0.46))
+                                } else {
+                                    HStack(spacing: 8) {
+                                        Text(URL(fileURLWithPath: vm.appPath).lastPathComponent)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(.white)
+                                        statusBadge
+                                    }
+                                    Text(vm.appPath)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.44))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Button(vm.t("Choose…", "Elegir…")) { vm.chooseApp() }
+                                .buttonStyle(.bordered)
+                        }
+
+                        if vm.appState == .readyRawMacOS {
+                            Divider().overlay(stroke)
+                            HStack(spacing: 12) {
+                                Text("BUNDLE ID")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundColor(.white.opacity(0.45))
+                                    .frame(width: labelColWidth, alignment: .leading)
+                                TextField("com.strayonios.game", text: $vm.bundleID)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.32)))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(stroke, lineWidth: 1))
+                            }
+                        }
+
+                        if case .invalid(let msg) = vm.appState {
+                            Label(msg, systemImage: "xmark.circle.fill")
                                 .font(.system(size: 11.5))
-                                .foregroundColor(.white.opacity(0.45))
-                        } else {
-                            Text(URL(fileURLWithPath: vm.appPath).lastPathComponent)
+                                .foregroundColor(.red.opacity(0.9))
+                        }
+                    }
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 13)
+                            .fill(isDropTargeted ? amber.opacity(0.11) : card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13)
+                            .stroke(
+                                isDropTargeted ? amber : stroke,
+                                style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: vm.appPath.isEmpty ? [6, 4] : [])
+                            )
+                    )
+                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                        guard let p = providers.first else { return false }
+                        _ = p.loadObject(ofClass: URL.self) { url, _ in
+                            if let u = url {
+                                DispatchQueue.main.async { vm.validateApp(path: u.path) }
+                            }
+                        }
+                        return true
+                    }
+                }
+
+                // STEP 2: Signing & Device (strictly aligned 2-column rows!)
+                VStack(alignment: .leading, spacing: 9) {
+                    StepBadge(
+                        number: "2",
+                        title: vm.t("Signing & Destination", "Firma y dispositivo"),
+                        amber: amber
+                    )
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        // Row A: Certificate
+                        HStack(spacing: 12) {
+                            rowLabel(vm.t("CERTIFICATE", "CERTIFICADO"))
+                            Picker("", selection: $vm.selectedIdentity) {
+                                Text(vm.t("Unsigned (patch only)", "Sin firmar (solo parchear)")).tag("")
+                                ForEach(vm.identities, id: \.self) { id in
+                                    Text(id).tag(id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        // Row B: Profile / Entitlements
+                        HStack(spacing: 12) {
+                            rowLabel(vm.t("MEMORY PROFILE", "PERFIL MEMORIA"))
+                            HStack(spacing: 8) {
+                                Image(systemName: vm.profileOrEntPath.isEmpty ? "memorychip" : "checkmark.shield.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(vm.profileOrEntPath.isEmpty ? .white.opacity(0.38) : .green)
+                                Text(vm.profileOrEntPath.isEmpty
+                                     ? vm.t("Optional (.mobileprovision or entitlements.plist)", "Opcional (.mobileprovision o entitlements.plist)")
+                                     : URL(fileURLWithPath: vm.profileOrEntPath).lastPathComponent)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(vm.profileOrEntPath.isEmpty ? .white.opacity(0.45) : .white)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if !vm.profileOrEntPath.isEmpty {
+                                    Button(vm.t("Clear", "Quitar")) { vm.profileOrEntPath = "" }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
+                                Button(vm.t("Choose…", "Elegir…")) { vm.chooseProfileOrEntitlements() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        // Row C: iPhone (now 100% left-aligned with rows above!)
+                        HStack(spacing: 12) {
+                            rowLabel("IPHONE")
+                            HStack(spacing: 8) {
+                                Picker("", selection: $vm.selectedDeviceUDID) {
+                                    Text(vm.t("Save on Mac (don't install yet)", "Guardar en el Mac (no instalar aún)")).tag("")
+                                    ForEach(vm.devices) { d in
+                                        Text(d.displayName).tag(d.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Button(action: { vm.refreshEnvironment() }) {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help(vm.t("Refresh certificates & iPhones", "Actualizar certificados e iPhones"))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        Divider().overlay(stroke)
+
+                        AmberCheckbox(
+                            isOn: $vm.applyBinaryPatches,
+                            label: vm.t("Apply verified gameplay patches (GFur 8 fur shells + bone limit fix)",
+                                        "Aplicar parches verificados (pelaje GFur de 8 capas + límite de huesos)"),
+                            amber: amber
+                        )
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 13).fill(card))
+                    .overlay(RoundedRectangle(cornerRadius: 13).stroke(stroke, lineWidth: 1))
+                }
+
+                // STEP 3: Action button + log toggle
+                HStack(spacing: 10) {
+                    Button(action: { vm.runPatch() }) {
+                        HStack(spacing: 9) {
+                            if vm.isRunning {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 12.5, weight: .bold))
+                            }
+                            Text(vm.buttonTitle)
                                 .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            Text(vm.appPath)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.45))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
                         }
+                        .foregroundColor(vm.canRun ? Color.black.opacity(0.92) : .white.opacity(0.38))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 11)
+                                .fill(
+                                    vm.canRun
+                                        ? LinearGradient(colors: [Color(red: 1.0, green: 0.62, blue: 0.18), amber],
+                                                         startPoint: .top, endPoint: .bottom)
+                                        : LinearGradient(colors: [Color.white.opacity(0.08), Color.white.opacity(0.08)],
+                                                         startPoint: .top, endPoint: .bottom)
+                                )
+                        )
+                        .shadow(color: vm.canRun ? amber.opacity(0.28) : .clear, radius: 10, y: 3)
                     }
-                    Spacer()
-                    Button("Choose…") { vm.chooseApp() }
-                        .buttonStyle(.bordered)
-                }
-                .padding(14)
-                .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(isDropTargeted ? amber.opacity(0.12) : card)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(isDropTargeted ? amber : stroke, style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: vm.appPath.isEmpty ? [5, 4] : []))
-                )
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    guard let p = providers.first else { return false }
-                    _ = p.loadObject(ofClass: URL.self) { url, _ in
-                        if let u = url {
-                            DispatchQueue.main.async { vm.validateApp(path: u.path) }
-                        }
-                    }
-                    return true
-                }
+                    .buttonStyle(.plain)
+                    .disabled(!vm.canRun)
 
-                // Inline validation hint
-                switch vm.appState {
-                case .empty:
-                    EmptyView()
-                case .ready:
-                    Label("Ready — found Stray-Mac-Shipping at bundle root.", systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.green.opacity(0.9))
-                case .rawMacOS:
-                    HStack(spacing: 8) {
-                        Label("Raw macOS app — convert it first with macos-on-ios-public.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(amber)
-                        Spacer()
-                        Button("Copy command") { vm.copyToClipboard(vm.convertCommand) }
-                            .font(.system(size: 11))
-                            .buttonStyle(.bordered)
-                    }
-                case .invalid(let msg):
-                    Label(msg, systemImage: "xmark.circle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.red.opacity(0.9))
-                }
-            }
-
-            // 2. Signing & Device Card
-            VStack(spacing: 12) {
-                HStack {
-                    Text("SIGNING CERT")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundColor(.white.opacity(0.45))
-                        .frame(width: 110, alignment: .leading)
-                    Picker("", selection: $vm.selectedIdentity) {
-                        Text("None (patch & compile only)").tag("")
-                        ForEach(vm.identities, id: \.self) { id in
-                            Text(id).tag(id)
-                        }
-                    }
-                    .labelsHidden()
-                }
-
-                HStack {
-                    Text("ENTITLEMENTS")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundColor(.white.opacity(0.45))
-                        .frame(width: 110, alignment: .leading)
-                    Text(vm.entitlementsPath.isEmpty ? "Optional (increased-memory-limit recommended)" : URL(fileURLWithPath: vm.entitlementsPath).lastPathComponent)
-                        .font(.system(size: 12))
-                        .foregroundColor(vm.entitlementsPath.isEmpty ? .white.opacity(0.45) : .white)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    if !vm.entitlementsPath.isEmpty {
-                        Button("Clear") { vm.entitlementsPath = "" }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.55))
-                    }
-                    Button("Choose…") { vm.chooseEntitlements() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-
-                HStack {
-                    Text("IPHONE")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundColor(.white.opacity(0.45))
-                        .frame(width: 110, alignment: .leading)
-                    Picker("", selection: $vm.selectedDeviceUDID) {
-                        Text("Don't install now").tag("")
-                        ForEach(vm.devices) { d in
-                            Text(d.displayName).tag(d.id)
-                        }
-                    }
-                    .labelsHidden()
-                    Button(action: { vm.refreshEnvironment() }) {
-                        Image(systemName: "arrow.clockwise")
+                    Button(vm.showLog ? vm.t("Hide Log", "Ocultar log") : vm.t("Log", "Ver log")) {
+                        withAnimation(.easeInOut(duration: 0.16)) { vm.showLog.toggle() }
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Refresh certificates and connected iPhones")
+                    .controlSize(.large)
                 }
 
-                Divider().overlay(stroke)
-
-                Toggle(isOn: $vm.applyBinaryPatches) {
-                    Text("Apply verified binary patches (GFur 8 shells & bone limit)")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.85))
+                if case .success(let msg) = vm.resultState {
+                    Label(msg, systemImage: "checkmark.seal.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.green)
+                } else if case .failure(let msg) = vm.resultState {
+                    Label(msg, systemImage: "exclamationmark.octagon.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.red)
                 }
-                .toggleStyle(.checkbox)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: 12).fill(card))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(stroke, lineWidth: 1))
 
-            // 3. Action bar
-            HStack(spacing: 12) {
-                Button(action: { vm.runPatch() }) {
-                    HStack(spacing: 8) {
-                        if vm.isRunning {
-                            ProgressView().controlSize(.small).colorInvert()
+                if vm.showLog {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                Text(vm.logText.isEmpty ? vm.t("No output yet.", "Sin salida todavía.") : vm.logText)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.84))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .id("bottom")
+                            }
+                            .frame(height: 135)
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.45)))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(stroke, lineWidth: 1))
+                            .onChange(of: vm.logText) { _ in
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
-                        Text(vm.buttonTitle)
-                            .font(.system(size: 13.5, weight: .semibold))
+                        Button(vm.t("Copy Log", "Copiar log")) { vm.copyToClipboard(vm.logText) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.55))
                     }
-                    .foregroundColor(vm.canRun ? .black : .white.opacity(0.45))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(vm.canRun ? amber : Color.white.opacity(0.10))
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!vm.canRun)
-
-                Button(vm.showLog ? "Hide Log" : "Show Log") {
-                    vm.showLog.toggle()
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if case .success(let msg) = vm.resultState {
-                Label(msg, systemImage: "checkmark.seal.fill")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.green)
-            } else if case .failure(let msg) = vm.resultState {
-                Label(msg, systemImage: "exclamationmark.octagon.fill")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.red)
-            }
-
-            if vm.showLog {
-                VStack(alignment: .trailing, spacing: 6) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            Text(vm.logText.isEmpty ? "Waiting for output…" : vm.logText)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.82))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                                .id("bottom")
-                        }
-                        .frame(height: 140)
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.45)))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(stroke, lineWidth: 1))
-                        .onChange(of: vm.logText) { _ in
-                            proxy.scrollTo("bottom", anchor: .bottom)
-                        }
-                    }
-                    Button("Copy Log") { vm.copyToClipboard(vm.logText) }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.white.opacity(0.55))
                 }
             }
-
-            Spacer(minLength: 0)
-        }
         .padding(22)
-        .frame(width: 660)
-        .background(bg)
+        .frame(width: 680)
+        .background(
+            ZStack {
+                bg
+                RadialGradient(
+                    colors: [amber.opacity(0.10), Color.clear],
+                    center: .topLeading,
+                    startRadius: 10,
+                    endRadius: 340
+                )
+            }
+        )
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch vm.appState {
+        case .readyRawMacOS:
+            Text(vm.t("macOS app · auto-convert", "macOS · auto-conversión"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(amber)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(amber.opacity(0.15))
+                .clipShape(Capsule())
+        case .readyConverted:
+            Text(vm.t("iOS bundle ready", "Bundle iOS listo"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.green)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.green.opacity(0.15))
+                .clipShape(Capsule())
+        default:
+            EmptyView()
+        }
+    }
+
+    private func rowLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.8)
+            .foregroundColor(.white.opacity(0.45))
+            .frame(width: labelColWidth, alignment: .leading)
+    }
+
+    private func langButton(_ code: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(code)
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .foregroundColor(active ? .black : .white.opacity(0.6))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(active ? amber : Color.clear))
+        }
+        .buttonStyle(.plain)
     }
 }
 
