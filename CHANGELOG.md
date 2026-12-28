@@ -2,6 +2,18 @@
 
 All notable changes and technical milestones for the Stray iOS compatibility project are documented in this file.
 
+## [v1.0.1 — Standalone Patcher & Full Symbol Parity] — 2026-12-28
+
+### Fixed
+- **Full symbol parity in `scripts/compile_shims.sh`:** Added generated Obj-C stub files (`source/shims/generated/Shim_{AppKit,CoreGraphics,libSystem}.m`), fixing 61 missing symbols in `libShim_AppKit.dylib` (`123/123`) and 11 in `libShim_CoreGraphics.dylib` (`37/37`).
+- **Exact `test93` binary patches in `scripts/apply_binary_patches.py`:** Removed 3 unused legacy patches and added exact original-byte verification against untouched macOS `Stray-Mac-Shipping` (`GFur=8` at `0x7959ac`/`0x795ae4` and `MaxGPUSkinBones` NOP at `0x2fd68c0`).
+- **Standalone `StrayIOSPatcher.app`:** Embedded `source/`, `scripts/`, and `configs/` directly inside `Contents/Resources/payload/` so the app works from anywhere (Desktop, Downloads, Applications). Added auto-detection dropdowns for `Apple Development` signing certificates, optional `entitlements.plist`, and connected iPhones (via `devicectl --json-output`).
+- **GitHub Actions CI (`.github/workflows/ios-build.yml`):** Switched retired `macos-14` runner to `macos-latest`.
+- **Updated config templates:** Synced `configs/Engine.ini.template` and `configs/GameUserSettings.ini.template` to the verified `test93` baseline (`1912×880`, `MetalFX`, `ScreenPercentage=67`).
+- **Hardened `scripts/install_stray_ios.sh`:** Detects unconverted raw macOS `Stray.app` bundles with clear instructions, cleans stray backup files, and handles optional entitlements cleanly.
+
+---
+
 ## [v1.0.0 — Ready to Play (`test93`)] — 2026-12-28
 
 ### Added

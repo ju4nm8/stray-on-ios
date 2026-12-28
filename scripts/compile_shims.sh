@@ -43,6 +43,7 @@ xcrun -sdk "${SDK}" clang \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
     -Wl,-reexport_framework,UIKit \
+    "${SHIMS_DIR}/generated/Shim_AppKit.m" \
     "${SHIMS_DIR}/AppKit.m" \
     "${SHIMS_DIR}/AppKit_Flat.m" \
     "${SHIMS_DIR}/AppKit_RuntimeHooks.m" \
@@ -72,6 +73,7 @@ xcrun -sdk "${SDK}" clang \
     -O2 -fobjc-arc -Wno-incompatible-library-redeclaration -Wno-deprecated-declarations -Wno-invalid-noreturn \
     -framework Foundation \
     -Wl,-reexport-lSystem \
+    "${SHIMS_DIR}/generated/Shim_libSystem.m" \
     "${SHIMS_DIR}/libSystem.m" \
     -o "${OUTPUT_DIR}/libShim_libSystem.dylib"
 
@@ -87,6 +89,7 @@ xcrun -sdk "${SDK}" clang \
     -framework UIKit \
     -framework Metal \
     -Wl,-reexport_framework,CoreGraphics \
+    "${SHIMS_DIR}/generated/Shim_CoreGraphics.m" \
     "${SHIMS_DIR}/CoreGraphics.m" \
     -o "${OUTPUT_DIR}/libShim_CoreGraphics.dylib"
 

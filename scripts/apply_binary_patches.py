@@ -1,55 +1,37 @@
 #!/usr/bin/env python3
-"""Apply verified ARM64 compatibility patches to a user-provided Stray-Mac-Shipping binary.
+"""Apply the 3 verified ARM64 compatibility patches from test93 to Stray-Mac-Shipping.
 
 Usage:
     python3 apply_binary_patches.py <path/to/Stray-Mac-Shipping> [--dry-run] [--no-backup]
 
 NOTE: This script does NOT contain game code or copyrighted assets. It modifies only
 a legally obtained local copy of Stray-Mac-Shipping (UE 4.27.2, macOS ARM64).
-Each patch checks the expected original OR already-patched bytes before writing so
-re-running is idempotent and mismatched versions fail safely.
+Every patch checks the exact expected original bytes OR already-patched bytes before
+writing, so re-running is idempotent and mismatched game versions fail safely.
 """
 import argparse
 import os
 import shutil
 import sys
 
-# (name, file_offset, expected_orig_hex_or_None, patch_hex)
+# Exact verified test93 patches: (name, file_offset, expected_orig_hex, patch_hex)
 PATCHES = [
     (
         "GFur static LayerCount = 8 shells",
         0x7959AC,
-        None,  # version-checked by length/idempotency below
+        "68aa44b91f05007100c59f1a",  # original UE4/GFur sequence
         "000180521f2003d51f2003d5",  # mov w0, #8; nop; nop
     ),
     (
         "GFur skeletal LayerCount = 8 shells",
         0x795AE4,
-        None,
+        "68aa44b91f05007100c59f1a",  # original UE4/GFur sequence
         "000180521f2003d51f2003d5",  # mov w0, #8; nop; nop
-    ),
-    (
-        "ABP_CatPawn SetVisibility(true, true)",
-        0x8F9134,
-        None,
-        "21008052",  # mov w1, #1
-    ),
-    (
-        "USkinnedMeshComponent NOP bHideSkin",
-        0x2FD67F0,
-        None,
-        "1f2003d5",  # nop
     ),
     (
         "USkinnedMeshComponent NOP MaxGPUSkinBones clamp",
         0x2FD68C0,
-        None,
-        "1f2003d5",  # nop
-    ),
-    (
-        "USkinnedMeshComponent NOP ShouldComponentAddToScene gate",
-        0x2FD6E44,
-        None,
+        "0cfcff54",  # b.le clamp
         "1f2003d5",  # nop
     ),
 ]
@@ -77,21 +59,23 @@ def main() -> int:
 
     # Verify Mach-O 64-bit little-endian ARM64 magic
     if data[:4] != b"\xcf\xfa\xed\xfe":
-        print("ERROR: binary is not a thinned ARM64 Mach-O (magic mismatch). Thin/convert first.", file=sys.stderr)
+        print("ERROR: binary is not a thinned ARM64 Mach-O (magic mismatch). Convert/thin first.", file=sys.stderr)
         return 1
 
     applied = 0
     already = 0
     for name, offset, orig_hex, patch_hex in PATCHES:
+        orig = bytes.fromhex(orig_hex)
         patch = bytes.fromhex(patch_hex)
         cur = bytes(data[offset : offset + len(patch)])
         if cur == patch:
             print(f"[OK/ALREADY] 0x{offset:08x} {name}")
             already += 1
             continue
-        if orig_hex is not None and cur != bytes.fromhex(orig_hex):
+        if cur != orig:
             print(
-                f"[MISMATCH] 0x{offset:08x} {name}: found {cur.hex()}, expected {orig_hex}",
+                f"[MISMATCH] 0x{offset:08x} {name}: found {cur.hex()}, expected {orig_hex}. "
+                "Aborting safely to avoid corrupting an unsupported binary version.",
                 file=sys.stderr,
             )
             return 2
@@ -105,16 +89,16 @@ def main() -> int:
         return 0
 
     if applied > 0:
-        bak = path + ".pre-strayios.orig"
-        if not args.no_backup and not os.path.exists(bak):
-            shutil.copy2(path, bak)
-            print(f"Backup saved outside .app recommended (created: {bak})")
+        if not args.no_backup:
+            bak = path + ".pre-strayios.orig"
+            if not os.path.exists(bak):
+                shutil.copy2(path, bak)
+                print(f"Backup created: {bak} (move outside .app before signing!)")
         with open(path, "wb") as f:
             f.write(data)
         print(f"Successfully applied {applied} patches ({already} already present).")
-        print("IMPORTANT: Move any .orig backup out of the .app bundle before codesign!")
     else:
-        print(f"All {already} patches were already applied.")
+        print(f"All {already} verified patches were already applied.")
     return 0
 
 
