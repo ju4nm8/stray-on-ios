@@ -35,6 +35,7 @@
 #import <stdatomic.h>
 #import <mach-o/dyld.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
@@ -2030,11 +2031,9 @@ static void ShimFgMaybeEncodeOnFinalCommit(id<MTLCommandBuffer> cb) {
         fd.outputHeight = outH;
         // Let iOS 27+ MetalFX manage previous color history internally when supported (safer across scene cuts/loads!)
         gFgInternalPrevColor = NO;
-        if ([fd respondsToSelector:@selector(setRequiresPrevColorTexture:)]) {
-            #pragma clang diagnostic push
-            #pragma clang diagnostic ignored "-Wunguarded-availability-new"
-            fd.requiresPrevColorTexture = NO;
-            #pragma clang diagnostic pop
+        SEL reqPrevSel = @selector(setRequiresPrevColorTexture:);
+        if ([fd respondsToSelector:reqPrevSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(fd, reqPrevSel, NO);
             gFgInternalPrevColor = YES;
         }
 
@@ -2181,9 +2180,11 @@ static void ShimFgMaybeEncodeOnFinalCommit(id<MTLCommandBuffer> cb) {
         fg.fieldOfView = 70.0f;
         fg.aspectRatio = (float)outW / (float)outH;
         fg.depthReversed = YES;
-        if ([fg respondsToSelector:@selector(setContentWidth:)]) {
-            fg.contentWidth = inW;
-            fg.contentHeight = inH;
+        SEL setCWSel = @selector(setContentWidth:);
+        SEL setCHSel = @selector(setContentHeight:);
+        if ([fg respondsToSelector:setCWSel] && [fg respondsToSelector:setCHSel]) {
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(fg, setCWSel, inW);
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(fg, setCHSel, inH);
         }
         if (capturedPreUI && gFgUiCompTex[outSlot]) {
             [fg setUITexture:gFgUiCompTex[outSlot]];
