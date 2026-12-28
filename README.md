@@ -1,6 +1,6 @@
 # Stray on iOS — Technical Compatibility Research
 
-> **Current project status (December 2026):** Stray is practically playable on physical iPhone hardware. The macOS ARM64 executable runs through gameplay with the cat and fur, foliage, lighting, water, audio, saves, and touch controls. Performance and visual quality still vary by scene. See [the current status](PROJECT_STATUS.md) and [device build report](docs/PLAYABLE_BUILD_STATUS.md).
+> **Current project status (December 2026 — Test 93):** **Stray is practically ready to play on iPhone 17 Pro Max (A19 Pro).** The original macOS ARM64 executable runs full 3D gameplay at **2K fullscreen (`1912×880`, 19.5:9)** using native **Apple `Metal4FX` (`BRNetV3`)** upscaling (`1282×590 → 1912×880`) + optional hardware **`MTLFXFrameInterpolator` `2X`** (crash-free in `test93`), reaching **56–64 FPS** (`36–45+` native in heavy areas, `60` in menus/tunnels), with audio, saves, `GFur=8`, persistent native Stray graphics settings, and a 4-theme touch HUD. See [Project Status](PROJECT_STATUS.md) and [Device Build Report](docs/PLAYABLE_BUILD_STATUS.md).
 
 This repository documents an experimental compatibility port. It does not distribute game executables or proprietary assets.
 
@@ -45,21 +45,21 @@ flowchart TD
 
 ---
 
-## 2. Current Engineering Status (Tests 43 to 70)
+## 2. Current Engineering Status (Tests 43 to 93)
 
-### Working in the latest device runs
-- The original macOS ARM64 executable runs through gameplay with Unreal Engine's Metal SM5 renderer.
-- Animated cat meshes, GFur, foliage, water, lighting, and shadows render in the 3D world.
-- Touch controls and physical game controllers work. The HUD supports four themes, adjustable camera sensitivity and opacity, fullscreen layout, and optional button labels.
-- Audio compatibility shims and persistent save/configuration data are part of the local build.
-- The tested temporal-AA configuration removes the earlier small black blocks. Monitored Metal resource and shader counters reported zero failures in tests 56–69.
+### Working & Verified on iPhone 17 Pro Max (`test93`)
+- **2K Fullscreen + Native Apple `Metal4FX` (`BRNetV3`):** Renders at `1282×590 → 1912×880` (`19.5:9`) with **zero black `NaN` blocks**, sharp moving cat silhouettes, `GFur=8`, `r.ViewDistanceScale=1.75`, and `16×` anisotropic filtering.
+- **Hardware `MTLFXFrameInterpolator` (`2X`, iOS 27+):** Toggleable live inside `⚙` (**`FRAME GEN: OFF (NATIVO)` ↔ `FRAME GEN: 2X (A19)`**) with on-screen toast, triple-buffered aligned snapshots, `requiresPrevColorTexture = NO`, first-frame `shouldResetHistory = YES`, and CB error tripwire. Verified crash-free in `test93` at **56–64 FPS** (`native=44–61 + fg=1–13`).
+- **Full World, Audio & Persistence:** Animated cats, shadows, foliage, puddles, rain, CoreAudio/AudioToolbox sound, and persistent `GameUserSettings.ini` (native Stray graphics options save and apply across restarts).
+- **Zero Debug Overrides:** `Info.plist` ships clean (`SHIMAutoStartGame=false`, `SHIMCaptureFrames=false`, `SHIMControllerReplay=false`, `MetalHudEnabled=false`).
+- **Plug-and-Play Helper Tools:** Use `scripts/install_stray_ios.sh`, `scripts/apply_binary_patches.py`, and the macOS `StrayIOSPatcher.app` release archive with your own legally purchased macOS `Stray.app`.
 
-### Remaining rough edges
-- Performance varies by scene: recent dense courtyard runs measured roughly 16–27 FPS, while lighter views reached about 50–60 FPS.
-- Occasional floating `(B)` interaction prompts and visual differences remain.
-- This uses the original macOS executable through a device-specific compatibility layer; it is not a native iOS recompile.
+### Known Limits
+- Apple's official `MTLFXFrameInterpolator` API on iOS 27 only supports **2X** midpoint interpolation (no native `3X` mode).
+- UE4.27 macOS `MetalRHI` contains empty `RHIRayTrace*` stubs, so hardware ray tracing is not available in the shipping binary.
+- If Apple's Metal Performance HUD still appears when `METAL HUD: OFF` in `⚙`, disable iOS's global switch: **Settings → Developer → Show Graphics HUD**.
 
-See [the device build report](docs/PLAYABLE_BUILD_STATUS.md) for test 43–70 changes and remaining issues.
+See [the device build report](docs/PLAYABLE_BUILD_STATUS.md) for full `test43–test93` details.
 
 ---
 

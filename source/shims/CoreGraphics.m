@@ -36,14 +36,19 @@ enum { kShimDisplay = 1 };
 // Measured once on the main thread at load (game threads must not touch UIKit).
 // Match AppKit.m's 1536x864 (scale 1.0) logical/drawable space so UE4 never creates
 // a mismatched 1434x660 window rendered into the top-left of a 1536x864 drawable.
-static CGSize gPixels = {1434, 660};
+static CGSize gPixels = {1912, 880};
 static double gHz = 120;
 __attribute__((constructor)) static void MeasureScreen(void) {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     double w = [ud doubleForKey:@"SHIMActiveViewportPointsW"];
     double h = [ud doubleForKey:@"SHIMActiveViewportPointsH"];
-    if ([ud boolForKey:@"SHIMAspectMigratedV2"] && w >= 640 && h >= 360) gPixels = CGSizeMake(round(w), round(h));
-    else gPixels = CGSizeMake(1434, 660);
+    if ([ud boolForKey:@"SHIMAspectMigratedV3"] && w >= 640 && h >= 360) gPixels = CGSizeMake(round(w), round(h));
+    else {
+        CGSize sb = UIScreen.mainScreen.bounds.size;
+        CGFloat lw = MAX(sb.width, sb.height), lh = MIN(sb.width, sb.height);
+        if (lw > 800.0) gPixels = CGSizeMake(round(lw * 2.0 / 2.0) * 2.0, round(lh * 2.0 / 2.0) * 2.0);
+        else gPixels = CGSizeMake(1912, 880);
+    }
     if (UIScreen.mainScreen.maximumFramesPerSecond > 0) gHz = UIScreen.mainScreen.maximumFramesPerSecond;
 }
 static CGSize ScreenPixels(void) { return gPixels; }

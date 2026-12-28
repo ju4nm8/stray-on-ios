@@ -1,6 +1,6 @@
 # Stray en iOS — Investigación de Compatibilidad Técnica
 
-> **Estado actual del proyecto (diciembre de 2026):** Stray es prácticamente jugable en un iPhone físico. El ejecutable macOS ARM64 corre durante el juego con el gato y su pelaje, vegetación, iluminación, agua, audio, partidas guardadas y controles táctiles. El rendimiento y la calidad visual cambian según la escena. Consulta el [estado del proyecto](PROJECT_STATUS.md) y el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md).
+> **Estado actual del proyecto (diciembre de 2026 — Test 93):** **Stray está prácticamente listo para jugar en iPhone 17 Pro Max (A19 Pro).** El ejecutable macOS ARM64 corre en **2K pantalla completa (`1912×880`, 19.5:9)** usando **`Metal4FX` (`BRNetV3`)** nativo (`1282×590 → 1912×880`) + **`MTLFXFrameInterpolator` `2X`** opcional por hardware (estable sin crashes en `test93`), alcanzando **56–64 FPS** (`36–45+` nativos en zonas densas, `60` en menús/túneles), con audio, guardados, `GFur=8`, persistencia real de ajustes gráficos y HUD táctil con 4 temas. Consulta el [estado del proyecto](PROJECT_STATUS.md) y el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md).
 
 Este repositorio documenta un port experimental de compatibilidad. No distribuye ejecutables del juego ni assets propietarios.
 
@@ -45,21 +45,21 @@ flowchart TD
 
 ---
 
-## 2. Estado Actual de la Ingeniería (Tests 43 a 70)
+## 2. Estado Actual de la Ingeniería (Tests 43 a 93)
 
-### Funciona en las pruebas recientes en dispositivo
-- El ejecutable macOS ARM64 original corre durante el juego con el renderizador Metal SM5 de Unreal Engine.
-- Se renderizan el gato animado, GFur, vegetación, agua, iluminación y sombras.
-- Funcionan los controles táctiles y los mandos físicos. El HUD ofrece cuatro temas, sensibilidad y opacidad ajustables, modo de pantalla completa y etiquetas opcionales.
-- La build local incluye shims de compatibilidad para audio y datos persistentes de partidas/configuración.
-- La configuración probada de TAA elimina los pequeños bloques negros anteriores. Los contadores monitorizados de Metal marcaron cero fallos en las pruebas 56–69.
+### Funciona y Verificado en iPhone 17 Pro Max (`test93`)
+- **2K Pantalla Completa + `Metal4FX` (`BRNetV3`) Nativo:** Renderiza `1282×590 → 1912×880` (`19.5:9`) con **0 bloques negros `NaN`**, silueta nítida del gato en movimiento, `GFur=8`, `r.ViewDistanceScale=1.75` y filtrado anisotrópico `16×`.
+- **`MTLFXFrameInterpolator` (`2X`, iOS 27+) por Hardware:** Activable en vivo desde `⚙` (**`FRAME GEN: OFF (NATIVO)` ↔ `FRAME GEN: 2X (A19)`**) con toast en pantalla, snapshots triple-buffered/alineados, `requiresPrevColorTexture = NO`, `shouldResetHistory = YES` en el primer frame y tripwire automático. Verificado sin crashes en `test93` a **56–64 FPS** (`native=44–61 + fg=1–13`).
+- **Mundo Completo, Audio y Persistencia:** Gatos animados, sombras, vegetación, charcos, lluvia, audio CoreAudio/AudioToolbox y `GameUserSettings.ini` persistente (los ajustes gráficos nativos de Stray sí se guardan).
+- **Flags de Producción Limpios:** `SHIMAutoStartGame=false`, `SHIMCaptureFrames=false`, `SHIMControllerReplay=false`, `MetalHudEnabled=false`.
+- **Herramientas Plug & Play:** Incluye `scripts/install_stray_ios.sh`, `scripts/apply_binary_patches.py` y el asistente macOS `StrayIOSPatcher.app` (en Releases) para aplicar el parche a tu propia copia legal de `Stray.app`.
 
-### Aspectos por pulir
-- El rendimiento depende de la escena: las pruebas recientes del patio denso midieron aproximadamente 16–27 FPS; vistas más ligeras alcanzaron 50–60 FPS.
-- Aún aparecen ocasionalmente indicadores `(B)` flotantes y diferencias visuales.
-- Se ejecuta el binario macOS original mediante una capa de compatibilidad específica del dispositivo; no es una recompilación nativa para iOS.
+### Límites Conocidos
+- La API oficial `MTLFXFrameInterpolator` de Apple en iOS 27 solo soporta interpolación **`2X`** (no existe modo `3X` nativo).
+- En `Stray-Mac-Shipping` (UE4.27), `RHIRayTrace*` son stubs vacíos (`ret`), por lo que no hay ray tracing por hardware.
+- Si el Metal Performance HUD sigue saliendo con `METAL HUD: OFF` en `⚙`, apaga el ajuste global de iOS: **Ajustes → Desarrollador → Mostrar HUD de gráficos**.
 
-Consulta el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md) para ver los cambios de las pruebas 43–70 y los problemas restantes.
+Consulta el [informe de la build en dispositivo](docs/PLAYABLE_BUILD_STATUS.md) para el detalle completo `test43–test93`.
 
 ---
 

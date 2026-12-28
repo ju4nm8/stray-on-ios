@@ -36,20 +36,53 @@
 #import <stdatomic.h>
 
 static atomic_uint gDrawables;
+static atomic_uint gNativeDrawables;
+static atomic_uint gFgDrawables;
+static atomic_bool gStatsHudEnabled;
 static IMP gNextDrawable;
+static __thread BOOL gTlsInFgNextDrawable = NO;
+
+extern void ShimFgOnEngineNextDrawable(CAMetalLayer *layer, id<CAMetalDrawable> drawable);
+
+__attribute__((visibility("default"))) void ShimSetStatsMetalHudEnabled(BOOL on) {
+    atomic_store(&gStatsHudEnabled, on);
+}
+
+__attribute__((visibility("default"))) id<CAMetalDrawable> ShimAcquireFgInterpDrawable(CAMetalLayer *layer) {
+    if (!layer || !gNextDrawable) return nil;
+    gTlsInFgNextDrawable = YES;
+    id<CAMetalDrawable> d = ((id (*)(id, SEL))gNextDrawable)(layer, @selector(nextDrawable));
+    gTlsInFgNextDrawable = NO;
+    if (d) {
+        atomic_fetch_add(&gDrawables, 1);
+        atomic_fetch_add(&gFgDrawables, 1);
+    }
+    return d;
+}
 
 static id ShimNextDrawable(id self, SEL _cmd) {
-    atomic_fetch_add(&gDrawables, 1);
-    // Metal HUD follows a layer; re-apply only when enabled by user toggle (or plist default).
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    BOOL hud = ([ud objectForKey:@"SHIMMetalHudEnabled"] != nil)
-        ? [ud boolForKey:@"SHIMMetalHudEnabled"]
-        : [NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"] boolValue];
-    if (hud && !((CAMetalLayer *)self).developerHUDProperties)
-        ((CAMetalLayer *)self).developerHUDProperties = @{@"mode": @"default"};
-    else if (!hud && ((CAMetalLayer *)self).developerHUDProperties)
-        ((CAMetalLayer *)self).developerHUDProperties = nil;
-    return ((id (*)(id, SEL))gNextDrawable)(self, _cmd);
+    CAMetalLayer *ml = (CAMetalLayer *)self;
+    BOOL hud = atomic_load(&gStatsHudEnabled);
+    static NSDictionary *sDefaultHudProps = nil;
+    static BOOL sLastAppliedHud = NO;
+    static BOOL sAppliedOnce = NO;
+    if (!sDefaultHudProps) sDefaultHudProps = @{@"mode": @"default"};
+    if (!sAppliedOnce || hud != sLastAppliedHud || (hud && !ml.developerHUDProperties) || (!hud && ml.developerHUDProperties)) {
+        sAppliedOnce = YES;
+        sLastAppliedHud = hud;
+        ml.developerHUDProperties = hud ? sDefaultHudProps : nil;
+    }
+    id<CAMetalDrawable> d = ((id (*)(id, SEL))gNextDrawable)(self, _cmd);
+    if (d) {
+        atomic_fetch_add(&gDrawables, 1);
+        if (gTlsInFgNextDrawable) {
+            atomic_fetch_add(&gFgDrawables, 1);
+        } else {
+            atomic_fetch_add(&gNativeDrawables, 1);
+            ShimFgOnEngineNextDrawable(ml, d);
+        }
+    }
+    return d;
 }
 
 static double CPUPercent(int *threadCount) {
@@ -78,6 +111,11 @@ static double FootprintMB(void) {
 }
 
 __attribute__((constructor)) static void ShimStatsInit(void) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL initHud = ([ud objectForKey:@"SHIMMetalHudEnabled"] != nil && [ud boolForKey:@"SHIMMetalHudResetV4"])
+        ? [ud boolForKey:@"SHIMMetalHudEnabled"]
+        : [NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"] boolValue];
+    atomic_store(&gStatsHudEnabled, initHud);
     NSNumber *on = NSBundle.mainBundle.infoDictionary[@"SHIMStats"];
     if (on && !on.boolValue) return;
     gNextDrawable = method_setImplementation(class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable)), (IMP)ShimNextDrawable);
@@ -90,8 +128,9 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
         static const char *thermal[] = {"nominal", "fair", "serious", "critical"};
         int threads = 0;
         double cpu = CPUPercent(&threads);
-        NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%lu loops=%u thermal=%s",
-              atomic_exchange(&gDrawables, 0), cpu, FootprintMB(), os_proc_available_memory() / 1048576.0, threads, (unsigned long)GCController.controllers.count, atomic_exchange(&gLoops, 0),
+        NSLog(@"SHIM STATS fps=%u (native=%u fg=%u) cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%lu loops=%u thermal=%s",
+              atomic_exchange(&gDrawables, 0), atomic_exchange(&gNativeDrawables, 0), atomic_exchange(&gFgDrawables, 0),
+              cpu, FootprintMB(), os_proc_available_memory() / 1048576.0, threads, (unsigned long)GCController.controllers.count, atomic_exchange(&gLoops, 0),
               thermal[MIN(3, (int)NSProcessInfo.processInfo.thermalState)]);
     });
     dispatch_resume(timer);

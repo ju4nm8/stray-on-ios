@@ -23,7 +23,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 // Metal on iOS: macOS's GPU enumeration with hot-plug observers. An iPad has one GPU and no
 // eGPU/hot-plug, so report the system default device and a do-nothing observer.
 #import <Metal/Metal.h>

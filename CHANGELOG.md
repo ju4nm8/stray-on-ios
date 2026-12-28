@@ -2,6 +2,21 @@
 
 All notable changes and technical milestones for the Stray iOS compatibility project are documented in this file.
 
+## [v1.0.0 — Ready to Play (`test93`)] — 2026-12-28
+
+### Added
+- Native Apple A19 Pro **`Metal4FX` (`_MFXTemporalScalingEffectV4` / `BRNetV3`)** temporal super-resolution at **2K fullscreen (`1282×590 → 1912×880`, 19.5:9)**.
+- Hardware **`MTLFXFrameInterpolator` `2X`** (iOS 27+) with live `⚙` toggle (**`FRAME GEN: OFF (NATIVO)` ↔ `FRAME GEN: 2X (A19)`**), active orange highlight, on-screen toast notification, and automatic CB error tripwire.
+- Plug-and-play helper tooling: `scripts/apply_binary_patches.py`, `scripts/install_stray_ios.sh`, and `configs/entitlements.template.plist` (plus macOS `StrayIOSPatcher.app` release bundle).
+
+### Fixed
+- Fixed `MTLFXFrameInterpolator` `BIF0 page fault` crashes with triple-buffered aligned snapshots (`1284×592`), `framebufferOnly` guards, `requiresPrevColorTexture = NO`, and `gFgNeedHistoryReset = YES` on the first frame after enable/create/scene-cut (`test93`: **56–64 FPS**, **0 faults**).
+- Cleaned locked/stale CVars in `Engine.ini` (`mfx.*`, `r.SSR.Quality`, `r.AmbientOcclusionLevels`, `r.EyeAdaptationQuality`, etc.) so native Stray graphics settings persist cleanly in `GameUserSettings.ini`.
+- Linked `-weak_framework MetalFX` in `scripts/compile_shims.sh` and verified all 7 iOS ARM64 shims compile cleanly.
+- Verified clean production `Info.plist` flags (`SHIMAutoStartGame=false`, `SHIMCaptureFrames=false`, `SHIMControllerReplay=false`, `MetalHudEnabled=false`) and `Metal HUD` reset.
+
+---
+
 ## [Playable Device Build] — 2026-12-26
 
 ### Added

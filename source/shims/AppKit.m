@@ -162,9 +162,9 @@ static void ShimComputeViewportMetrics(CGRect containerBounds, UIEdgeInsets safe
     if (outFrameInContainer) *outFrameInContainer = CGRectMake(ox, oy, vpW, vpH);
     // Expose target render pixel dimensions with scale=1.0 to AppKit/CoreGraphics
     // so Unreal never divides the window or viewport size by 2.0!
-    // In FullScreen mode (956x440 pt on iPhone 17 Pro Max), use 1.5x -> 1434x660 exact 1:2 OLED pixels
-    // (zero black bars AND 29% fewer pixels than 1536x864!).
-    CGFloat effScale = (gAspectMode == ShimAspectModeFullScreen && landW > 800.0) ? 1.5 : gCurrentLayerContentsScale;
+    // In FullScreen mode (956x440 pt on iPhone 17 Pro Max), use 2.0x -> 1912x880 true 2K widescreen output
+    // reconstructed via Epic TAAU (75% = 1434x660 internal 3D -> razor-sharp 1912x880 output, zero black bars!).
+    CGFloat effScale = (gAspectMode == ShimAspectModeFullScreen && landW > 800.0) ? 2.0 : gCurrentLayerContentsScale;
     if (outPoints) *outPoints = CGSizeMake(round(vpW * effScale / 2.0) * 2.0,
                                            round(vpH * effScale / 2.0) * 2.0);
     if (outScale) *outScale = 1.0;
@@ -174,9 +174,10 @@ static void ShimInitializeDefaultViewportMetrics(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        if (![ud boolForKey:@"SHIMAspectMigratedV2"]) {
+        if (![ud boolForKey:@"SHIMAspectMigratedV3"]) {
             gAspectMode = ShimAspectModeFullScreen;
             [ud setInteger:gAspectMode forKey:@"SHIMAspectMode"];
+            [ud setBool:YES forKey:@"SHIMAspectMigratedV3"];
             [ud setBool:YES forKey:@"SHIMAspectMigratedV2"];
         } else if ([ud objectForKey:@"SHIMAspectMode"]) {
             gAspectMode = (ShimAspectMode)[ud integerForKey:@"SHIMAspectMode"];
@@ -195,16 +196,23 @@ static void ShimInitializeDefaultViewportMetrics(void) {
         if ([ud objectForKey:@"SHIMShowButtonLabels"]) {
             gShowButtonLabels = [ud boolForKey:@"SHIMShowButtonLabels"];
         }
-        if (![ud boolForKey:@"SHIMMetalHudResetV2"]) {
+        NSNumber *hudObj = [ud objectForKey:@"SHIMMetalHudEnabled"];
+        BOOL hadV4 = [ud boolForKey:@"SHIMMetalHudResetV4"];
+        if (!hadV4) {
             gMetalHudEnabled = NO;
             [ud setBool:NO forKey:@"SHIMMetalHudEnabled"];
             [ud setBool:YES forKey:@"SHIMMetalHudResetV2"];
-        } else if ([ud objectForKey:@"SHIMMetalHudEnabled"]) {
+            [ud setBool:YES forKey:@"SHIMMetalHudResetV3"];
+            [ud setBool:YES forKey:@"SHIMMetalHudResetV4"];
+            [ud synchronize];
+        } else if (hudObj != nil) {
             gMetalHudEnabled = [ud boolForKey:@"SHIMMetalHudEnabled"];
         } else {
             NSNumber *plistHud = NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"];
             gMetalHudEnabled = plistHud ? plistHud.boolValue : NO;
         }
+        NSLog(@"SHIM INIT MetalHUD: hadV4=%d obj=%@ plist=%@ -> gMetalHudEnabled=%d",
+              hadV4, hudObj, NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"], gMetalHudEnabled);
         CGRect f; CGSize pts; CGFloat sc;
         ShimComputeViewportMetrics(CGRectZero, UIEdgeInsetsZero, &f, &pts, &sc);
         gCurrentViewportContainerRect = f;
@@ -713,19 +721,26 @@ static NSWindow *ShimActiveGameWindow(void) {
     return gWindows.lastObject;
 }
 
+extern void ShimSetStatsMetalHudEnabled(BOOL on);
+
 static void ShimApplyMetalHudSetting(void) {
+    ShimSetStatsMetalHudEnabled(gMetalHudEnabled);
     NSDictionary *props = gMetalHudEnabled ? @{@"mode": @"default"} : nil;
+    NSLog(@"SHIM MetalHUD apply -> enabled=%d props=%@ env=%s",
+          gMetalHudEnabled, props, getenv("MTL_HUD_ENABLED") ?: "(null)");
     for (NSWindow *w in gWindows) {
         if (!w.contentView) continue;
         for (CALayer *l in w.contentView.hostView.layer.sublayers) {
             if ([l isKindOfClass:CAMetalLayer.class]) {
                 ((CAMetalLayer *)l).developerHUDProperties = props;
+                NSLog(@"SHIM MetalHUD layer=%p afterSet=%@", l, ((CAMetalLayer *)l).developerHUDProperties);
             }
         }
         for (NSView *sub in w.contentView.shimSubviews) {
             for (CALayer *l in sub.hostView.layer.sublayers) {
                 if ([l isKindOfClass:CAMetalLayer.class]) {
                     ((CAMetalLayer *)l).developerHUDProperties = props;
+                    NSLog(@"SHIM MetalHUD sublayer=%p afterSet=%@", l, ((CAMetalLayer *)l).developerHUDProperties);
                 }
             }
         }
@@ -1187,11 +1202,14 @@ static void ShimSanitizeGameUserSettingsIni(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:prefsDir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *iniPath = [prefsDir stringByAppendingPathComponent:@"GameUserSettings.ini"];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL migrateDefaults = ![ud boolForKey:@"SHIMGraphicsDefaultsV2"];
 
     NSString *existing = [NSString stringWithContentsOfFile:iniPath encoding:NSUTF8StringEncoding error:nil];
     if (!existing || existing.length == 0) {
         NSString *fresh = [NSString stringWithFormat:
             @"[/Script/Hk_project.HKGameUserSettings]\n"
+            @"ScalingSolution=MetalFX\n"
             @"ResolutionSizeX=%d\n"
             @"ResolutionSizeY=%d\n"
             @"LastUserConfirmedResolutionSizeX=%d\n"
@@ -1203,8 +1221,11 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"FullscreenMode=0\n"
             @"LastConfirmedFullscreenMode=0\n"
             @"PreferredFullscreenMode=0\n"
+            @"bUseVSync=False\n"
             @"bUseDynamicResolution=False\n"
-            @"ScalingSolution=BuiltIn\n\n"
+            @"FrameRateLimit=60.000000\n"
+            @"ScreenPercentage=67\n"
+            @"SteamDeckScreenPercentage=67\n\n"
             @"[/Script/Engine.GameUserSettings]\n"
             @"ResolutionSizeX=%d\n"
             @"ResolutionSizeY=%d\n"
@@ -1217,15 +1238,31 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"FullscreenMode=0\n"
             @"LastConfirmedFullscreenMode=0\n"
             @"PreferredFullscreenMode=0\n"
-            @"bUseDynamicResolution=False\n",
+            @"bUseVSync=False\n"
+            @"FrameRateLimit=60.000000\n"
+            @"bUseDynamicResolution=False\n\n"
+            @"[ScalabilityGroups]\n"
+            @"sg.ResolutionQuality=67.000000\n"
+            @"sg.ViewDistanceQuality=3\n"
+            @"sg.AntiAliasingQuality=3\n"
+            @"sg.ShadowQuality=2\n"
+            @"sg.PostProcessQuality=2\n"
+            @"sg.TextureQuality=3\n"
+            @"sg.EffectsQuality=1\n"
+            @"sg.FoliageQuality=3\n"
+            @"sg.ShadingQuality=3\n",
             targetW, targetH, targetW, targetH, targetW, targetH, targetW, targetH,
             targetW, targetH, targetW, targetH, targetW, targetH, targetW, targetH];
         [fresh writeToFile:iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSLog(@"SHIM GameUserSettings.ini initialized at %@ with %dx%d (FullscreenMode=0)", iniPath, targetW, targetH);
+        NSLog(@"SHIM GameUserSettings.ini initialized at %@ with %dx%d (MetalFX 67%%, FullscreenMode=0)", iniPath, targetW, targetH);
     } else {
+        // Only enforce viewport/fullscreen safety invariants every launch!
+        // Apply tuned graphics defaults (ScalingSolution, sg.*, ScreenPercentage) ONLY ONCE (SHIMGraphicsDefaultsV2)
+        // so user changes inside Stray's native Graphics menu ALWAYS persist across restarts!
         NSMutableArray<NSString *> *lines = [[existing componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] mutableCopy];
         BOOL modified = NO;
         BOOL hasScalingSolution = NO;
+        BOOL hasBUseVSync = NO;
         for (NSUInteger i = 0; i < lines.count; i++) {
             NSString *line = lines[i];
             if ([line hasPrefix:@"ResolutionSizeX="] ||
@@ -1250,56 +1287,249 @@ static void ShimSanitizeGameUserSettingsIni(void) {
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
             } else if ([line hasPrefix:@"ScalingSolution="]) {
                 hasScalingSolution = YES;
-                NSString *rep = @"ScalingSolution=BuiltIn";
-                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"sg.TextureQuality="] ||
-                       [line hasPrefix:@"sg.FoliageQuality="] ||
+                if (migrateDefaults) {
+                    NSString *rep = @"ScalingSolution=MetalFX";
+                    if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+                }
+            } else if ([line hasPrefix:@"bUseVSync="]) {
+                hasBUseVSync = YES;
+                if (migrateDefaults) {
+                    NSString *rep = @"bUseVSync=False";
+                    if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+                }
+            } else if (migrateDefaults && (
+                       [line hasPrefix:@"sg.TextureQuality="] ||
                        [line hasPrefix:@"sg.AntiAliasingQuality="] ||
-                       [line hasPrefix:@"sg.ShadingQuality="]) {
+                       [line hasPrefix:@"sg.ShadingQuality="] ||
+                       [line hasPrefix:@"sg.ViewDistanceQuality="] ||
+                       [line hasPrefix:@"sg.FoliageQuality="])) {
                 NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
                 NSString *rep = [NSString stringWithFormat:@"%@=3", key];
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"sg.ViewDistanceQuality="]) {
-                NSString *rep = @"sg.ViewDistanceQuality=1";
+            } else if (migrateDefaults && [line hasPrefix:@"FrameRateLimit="]) {
+                NSString *rep = @"FrameRateLimit=60.000000";
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"sg.ShadowQuality="] ||
-                       [line hasPrefix:@"sg.PostProcessQuality="]) {
-                NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-                NSString *rep = [NSString stringWithFormat:@"%@=2", key];
+            } else if (migrateDefaults && [line hasPrefix:@"sg.ShadowQuality="]) {
+                NSString *rep = @"sg.ShadowQuality=2";
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"sg.EffectsQuality="]) {
+            } else if (migrateDefaults && [line hasPrefix:@"sg.PostProcessQuality="]) {
+                NSString *rep = @"sg.PostProcessQuality=2";
+                if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
+            } else if (migrateDefaults && [line hasPrefix:@"sg.EffectsQuality="]) {
                 NSString *rep = @"sg.EffectsQuality=1";
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"sg.ResolutionQuality="]) {
-                NSString *rep = @"sg.ResolutionQuality=100.000000";
+            } else if (migrateDefaults && [line hasPrefix:@"sg.ResolutionQuality="]) {
+                NSString *rep = @"sg.ResolutionQuality=67.000000";
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
-            } else if ([line hasPrefix:@"ScreenPercentage="] ||
-                       [line hasPrefix:@"SteamDeckScreenPercentage="]) {
+            } else if (migrateDefaults && ([line hasPrefix:@"ScreenPercentage="] ||
+                       [line hasPrefix:@"SteamDeckScreenPercentage="])) {
                 NSString *key = [[line componentsSeparatedByString:@"="] firstObject];
-                NSString *rep = [NSString stringWithFormat:@"%@=100", key];
+                NSString *rep = [NSString stringWithFormat:@"%@=67", key];
                 if (![line isEqualToString:rep]) { lines[i] = rep; modified = YES; }
             }
         }
-        if (!hasScalingSolution) {
+        if (!hasScalingSolution && migrateDefaults) {
             NSInteger hkIdx = -1;
             for (NSUInteger i = 0; i < lines.count; i++) {
                 if ([lines[i] containsString:@"[/Script/Hk_project.HKGameUserSettings]"]) { hkIdx = (NSInteger)i; break; }
             }
-            if (hkIdx >= 0) [lines insertObject:@"ScalingSolution=BuiltIn" atIndex:(NSUInteger)(hkIdx + 1)];
-            else [lines addObject:@"ScalingSolution=BuiltIn"];
+            if (hkIdx >= 0) [lines insertObject:@"ScalingSolution=MetalFX" atIndex:(NSUInteger)(hkIdx + 1)];
+            else [lines addObject:@"ScalingSolution=MetalFX"];
+            modified = YES;
+        }
+        if (!hasBUseVSync && migrateDefaults) {
+            [lines addObject:@"bUseVSync=False"];
             modified = YES;
         }
         if (modified) {
             NSString *outText = [lines componentsJoinedByString:@"\n"];
             [outText writeToFile:iniPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            NSLog(@"SHIM GameUserSettings.ini sanitized to %dx%d (FullscreenMode=0, BuiltIn scaling, 85%% res, optimized sg.*)", targetW, targetH);
+            NSLog(@"SHIM GameUserSettings.ini %@ at %dx%d (migrate=%d)", migrateDefaults ? @"migrated defaults" : @"preserved user settings", targetW, targetH, migrateDefaults);
         } else {
-            NSLog(@"SHIM GameUserSettings.ini already matches %dx%d", targetW, targetH);
+            NSLog(@"SHIM GameUserSettings.ini preserved user settings (%dx%d)", targetW, targetH);
         }
     }
 
     NSString *engineIniPath = [prefsDir stringByAppendingPathComponent:@"Engine.ini"];
     NSString *existingEngine = [NSString stringWithContentsOfFile:engineIniPath encoding:NSUTF8StringEncoding error:nil];
+
+    // Write explicit Scalability.ini override on first launch / migration (so user tiers scale properly
+    // and never get clobbered on restart). Optimized for A19 Pro: 30-45+ FPS native even at the waterfall!
+    NSString *scalabilityPath = [prefsDir stringByAppendingPathComponent:@"Scalability.ini"];
+    NSString *scalabilityText =
+        @"[AntiAliasingQuality@3]\n"
+        @"r.PostProcessAAQuality=6\n"
+        @"r.TemporalAACatmullRom=1\n"
+        @"r.TemporalAASamples=8\n"
+        @"r.TemporalAAFilterSize=0.75\n\n"
+        @"[ViewDistanceQuality@0]\n"
+        @"r.ViewDistanceScale=0.80\n"
+        @"r.SkeletalMeshLODBias=1\n\n"
+        @"[ViewDistanceQuality@1]\n"
+        @"r.ViewDistanceScale=1.20\n"
+        @"r.SkeletalMeshLODBias=0\n\n"
+        @"[ViewDistanceQuality@2]\n"
+        @"r.ViewDistanceScale=1.55\n"
+        @"r.SkeletalMeshLODBias=0\n\n"
+        @"[ViewDistanceQuality@3]\n"
+        @"r.ViewDistanceScale=1.75\n"
+        @"r.SkeletalMeshLODBias=0\n\n"
+        @"[ShadowQuality@0]\n"
+        @"r.ShadowQuality=1\n"
+        @"r.Shadow.CSM.MaxCascades=1\n"
+        @"r.Shadow.MaxResolution=256\n"
+        @"r.Shadow.MaxCSMResolution=256\n"
+        @"r.Shadow.DistanceScale=0.25\n"
+        @"r.VolumetricFog=0\n"
+        @"r.DistanceFieldShadowing=0\n"
+        @"r.DistanceFieldAO=0\n\n"
+        @"[ShadowQuality@1]\n"
+        @"r.ShadowQuality=2\n"
+        @"r.Shadow.CSM.MaxCascades=1\n"
+        @"r.Shadow.MaxResolution=512\n"
+        @"r.Shadow.MaxCSMResolution=512\n"
+        @"r.Shadow.DistanceScale=0.32\n"
+        @"r.MinScreenRadiusForCSMDepth=0.20\n"
+        @"r.VolumetricFog=1\n"
+        @"r.VolumetricFog.GridPixelSize=32\n"
+        @"r.VolumetricFog.GridSizeZ=16\n"
+        @"r.DistanceFieldShadowing=0\n"
+        @"r.DistanceFieldAO=0\n\n"
+        @"[ShadowQuality@2]\n"
+        @"r.LightFunctionQuality=1\n"
+        @"r.ShadowQuality=3\n"
+        @"r.Shadow.CSM.MaxCascades=1\n"
+        @"r.Shadow.MaxResolution=512\n"
+        @"r.Shadow.MaxCSMResolution=512\n"
+        @"r.Shadow.RadiusThreshold=0.09\n"
+        @"r.Shadow.DistanceScale=0.40\n"
+        @"r.Shadow.CSM.TransitionScale=0.5\n"
+        @"r.Shadow.PreShadowResolutionFactor=0.5\n"
+        @"r.Shadow.CacheWholeSceneShadows=1\n"
+        @"r.MinScreenRadiusForCSMDepth=0.18\n"
+        @"r.DistanceFieldShadowing=0\n"
+        @"r.DistanceFieldAO=0\n"
+        @"r.AOQuality=1\n"
+        @"r.VolumetricFog=1\n"
+        @"r.VolumetricFog.GridPixelSize=28\n"
+        @"r.VolumetricFog.GridSizeZ=24\n"
+        @"r.VolumetricFog.HistoryMissSupersampleCount=1\n"
+        @"r.LightMaxDrawDistanceScale=1.0\n"
+        @"r.CapsuleShadows=0\n\n"
+        @"[ShadowQuality@3]\n"
+        @"r.LightFunctionQuality=1\n"
+        @"r.ShadowQuality=3\n"
+        @"r.Shadow.CSM.MaxCascades=1\n"
+        @"r.Shadow.MaxResolution=768\n"
+        @"r.Shadow.MaxCSMResolution=768\n"
+        @"r.Shadow.RadiusThreshold=0.07\n"
+        @"r.Shadow.DistanceScale=0.50\n"
+        @"r.Shadow.CSM.TransitionScale=0.5\n"
+        @"r.Shadow.PreShadowResolutionFactor=0.5\n"
+        @"r.Shadow.CacheWholeSceneShadows=1\n"
+        @"r.MinScreenRadiusForCSMDepth=0.14\n"
+        @"r.DistanceFieldShadowing=0\n"
+        @"r.DistanceFieldAO=0\n"
+        @"r.AOQuality=1\n"
+        @"r.VolumetricFog=1\n"
+        @"r.VolumetricFog.GridPixelSize=24\n"
+        @"r.VolumetricFog.GridSizeZ=24\n"
+        @"r.VolumetricFog.HistoryMissSupersampleCount=1\n"
+        @"r.LightMaxDrawDistanceScale=1.0\n"
+        @"r.CapsuleShadows=0\n\n"
+        @"[PostProcessQuality@2]\n"
+        @"r.MotionBlurQuality=0\n"
+        @"r.DepthOfFieldQuality=0\n"
+        @"r.AmbientOcclusionMipLevelFactor=1.0\n"
+        @"r.AmbientOcclusionMaxQuality=25\n"
+        @"r.AmbientOcclusionLevels=1\n"
+        @"r.AmbientOcclusionRadiusScale=1.0\n"
+        @"r.LensFlareQuality=0\n"
+        @"r.SceneColorFringeQuality=0\n"
+        @"r.EyeAdaptationQuality=1\n"
+        @"r.BloomQuality=1\n"
+        @"r.FastBlurThreshold=3\n"
+        @"r.Upscale.Quality=3\n"
+        @"r.Tonemapper.GrainQuantization=0\n"
+        @"r.Tonemapper.Quality=3\n"
+        @"r.Tonemapper.Sharpen=0.48\n"
+        @"r.LightShaftQuality=1\n\n"
+        @"[PostProcessQuality@3]\n"
+        @"r.MotionBlurQuality=0\n"
+        @"r.DepthOfFieldQuality=0\n"
+        @"r.AmbientOcclusionMipLevelFactor=1.0\n"
+        @"r.AmbientOcclusionMaxQuality=35\n"
+        @"r.AmbientOcclusionLevels=1\n"
+        @"r.AmbientOcclusionRadiusScale=1.0\n"
+        @"r.LensFlareQuality=0\n"
+        @"r.SceneColorFringeQuality=0\n"
+        @"r.EyeAdaptationQuality=1\n"
+        @"r.BloomQuality=2\n"
+        @"r.FastBlurThreshold=3\n"
+        @"r.Upscale.Quality=3\n"
+        @"r.Tonemapper.GrainQuantization=0\n"
+        @"r.Tonemapper.Quality=3\n"
+        @"r.Tonemapper.Sharpen=0.50\n"
+        @"r.LightShaftQuality=1\n\n"
+        @"[EffectsQuality@1]\n"
+        @"r.TranslucencyLightingVolumeDim=24\n"
+        @"r.TranslucencyVolumeBlur=0\n"
+        @"r.RefractionQuality=0\n"
+        @"r.SSR.Quality=0\n"
+        @"r.SSR.HalfResSceneColor=1\n"
+        @"r.SceneColorFormat=3\n"
+        @"r.DetailMode=1\n"
+        @"r.MaterialQualityLevel=1\n"
+        @"r.AnisotropicMaterials=0\n"
+        @"r.SSS.Scale=0\n"
+        @"r.SSS.SampleSet=0\n"
+        @"r.SSS.Quality=0\n"
+        @"r.SSS.HalfRes=1\n"
+        @"r.SSGI.Quality=0\n"
+        @"r.EmitterSpawnRateScale=0.5\n"
+        @"r.ParticleLightQuality=0\n"
+        @"r.SkyAtmosphere.FastSkyLUT=1\n"
+        @"r.SkyAtmosphere.FastSkyLUT.SampleCountMin=4.0\n"
+        @"r.SkyAtmosphere.FastSkyLUT.SampleCountMax=32.0\n"
+        @"r.SkyAtmosphere.SampleCountMin=4.0\n"
+        @"r.SkyAtmosphere.SampleCountMax=32.0\n"
+        @"r.SkyLight.RealTimeReflectionCapture=0\n"
+        @"fx.Niagara.QualityLevel=1\n\n"
+        @"[FoliageQuality@2]\n"
+        @"foliage.DensityScale=0.34\n"
+        @"foliage.MinLOD=0\n"
+        @"foliage.DitheredLOD=1\n"
+        @"grass.densityScale=0.30\n"
+        @"grass.CullDistanceScale=0.75\n"
+        @"grass.DisableDynamicShadows=1\n"
+        @"foliage.LODDistanceScale=0.22\n"
+        @"foliage.MinimumScreenSize=0.055\n"
+        @"foliage.OverestimateLOD=1\n"
+        @"foliage.MaxTrianglesToRender=480000\n"
+        @"r.ParticleLODBias=0\n\n"
+        @"[FoliageQuality@3]\n"
+        @"foliage.DensityScale=0.38\n"
+        @"foliage.MinLOD=0\n"
+        @"foliage.DitheredLOD=1\n"
+        @"grass.densityScale=0.32\n"
+        @"grass.CullDistanceScale=0.80\n"
+        @"grass.DisableDynamicShadows=1\n"
+        @"foliage.LODDistanceScale=0.25\n"
+        @"foliage.MinimumScreenSize=0.050\n"
+        @"foliage.OverestimateLOD=1\n"
+        @"foliage.MaxTrianglesToRender=520000\n"
+        @"r.ParticleLODBias=0\n\n"
+        @"[ShadingQuality@3]\n"
+        @"r.SubsurfaceScattering=0\n"
+        @"r.SSS.Quality=0\n"
+        @"r.SSS.Scale=0\n";
+    if (migrateDefaults || ![fm fileExistsAtPath:scalabilityPath]) {
+        [scalabilityText writeToFile:scalabilityPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSLog(@"SHIM Scalability.ini written at %@ (A19 Pro TBDR-tuned tiers @0..@3)", scalabilityPath);
+    }
+    if (migrateDefaults) {
+        [ud setBool:YES forKey:@"SHIMGraphicsDefaultsV2"];
+    }
 
     // Core content paths required by Stray and its cooked plugins
     NSArray<NSString *> *corePaths = @[
@@ -1352,47 +1582,47 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"r.DefaultFeature.Bloom": @"True",
             @"r.DefaultFeature.MotionBlur": @"False",
             @"r.DefaultFeature.AntiAliasing": @"2",
-            @"r.EarlyZPass": @"2",
-            @"r.EarlyZPassMovable": @"True",
-            @"r.EarlyZPassOnlyMaterialMasking": @"True",
+            @"r.EarlyZPass": @"1",
+            @"r.EarlyZPassMovable": @"False",
+            @"r.EarlyZPassOnlyMaterialMasking": @"False",
+            @"r.MinScreenRadiusForDepthPrepass": @"0.40",
+            @"r.RayTracing": @"False",
             @"r.DBuffer": @"True",
             @"r.StencilForLODDither": @"True",
             @"r.SkinCache.CompileShaders": @"True",
             @"r.SupportPointLightWholeSceneShadows": @"True",
             @"r.SupportReversedIndexBuffers": @"False",
-            @"r.SceneColorFormat": @"4",
-            @"r.Tonemapper.Sharpen": @"0.2"
+            @"r.SceneColorFormat": @"3"
         },
         @"[SystemSettings]": @{
-            @"mfx.Enabled": @"0",
-            @"mfx.Mode": @"0",
-            @"mfx.DenoiseReflections": @"0",
-            @"r.TemporalAA.Upscaler": @"0",
-            @"r.TemporalAA.Upsampling": @"0",
+            // ONLY hardware/iOS invariants live here! User-editable settings (r.mfx.Enabled,
+            // r.ScreenPercentage, r.ShadowQuality, r.ViewDistanceScale, r.Tonemapper.Sharpen,
+            // r.MotionBlurQuality, foliage.*) are controlled by GameUserSettings.ini + Scalability.ini
+            // so changes inside Stray's native Graphics menu apply AND persist across restarts!
+            @"r.VSync": @"0",
+            @"t.MaxFPS": @"60",
+            @"r.OneFrameThreadLag": @"1",
+            @"r.FinishCurrentFrame": @"0",
+            @"r.RHICmdUseParallelAlgorithms": @"1",
+            @"r.RHICmdUseThread": @"1",
+            @"r.mfx.Mode": @"1",
+            @"r.mfx.DenoiseReflections": @"0",
+            @"r.TemporalAA.Upscaler": @"1",
+            @"r.TemporalAA.Upsampling": @"1",
             @"r.TemporalAA.R11G11B10History": @"0",
             @"r.TemporalAA.Algorithm": @"0",
-            @"r.SceneColorFormat": @"4",
-            @"r.MotionBlurQuality": @"0",
-            @"r.DepthOfFieldQuality": @"0",
-            @"r.PostProcessAAQuality": @"3",
-            @"r.ScreenPercentage": @"100",
-            @"r.DetailMode": @"1",
-            @"r.MaterialQualityLevel": @"1",
-            @"foliage.DensityScale": @"1.0",
-            @"grass.DensityScale": @"1.0",
-            @"r.FoliageMinimumScreenSize": @"0.02",
-            @"foliage.LODDistanceScale": @"0.85",
-            @"foliage.ForceLOD": @"0",
-            @"r.StaticMeshLODDistanceScale": @"1.0",
-            @"r.ViewDistanceScale": @"1.0",
+            @"r.TemporalAACatmullRom": @"1",
+            @"r.SceneColorFormat": @"3",
+            @"r.StaticMeshLODDistanceScale": @"2.30",
             @"r.AllowOcclusionQueries": @"1",
             @"r.HZBOcclusion": @"0",
-            @"r.EarlyZPass": @"2",
-            @"r.EarlyZPassMovable": @"1",
-            @"r.EarlyZPassOnlyMaterialMasking": @"1",
+            @"r.EarlyZPass": @"1",
+            @"r.EarlyZPassMovable": @"0",
+            @"r.EarlyZPassOnlyMaterialMasking": @"0",
+            @"r.MinScreenRadiusForDepthPrepass": @"0.40",
+            @"r.RayTracing": @"0",
             @"r.StencilForLODDither": @"1",
             @"r.SkinCache.Mode": @"1",
-            @"r.SkeletalMeshLODBias": @"0",
             @"r.ForceLOD": @"0",
             @"showflag.SkeletalMeshes": @"1",
             @"showflag.Foliage": @"1",
@@ -1402,21 +1632,15 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"r.SSS.Scale": @"0",
             @"r.SSS.SampleSet": @"0",
             @"r.SSS.HalfRes": @"1",
+            @"r.SSGI.Quality": @"0",
             @"r.DistanceFieldShadowing": @"0",
             @"r.DistanceFieldAO": @"0",
-            @"r.CapsuleShadows": @"1",
-            @"r.ShadowQuality": @"3",
-            @"r.Shadow.CSM.MaxCascades": @"2",
-            @"r.Shadow.MaxResolution": @"1024",
-            @"r.Shadow.DistanceScale": @"0.7",
-            @"r.DefaultFeature.AmbientOcclusion": @"1",
-            @"r.AmbientOcclusionLevels": @"1",
-            @"r.AmbientOcclusionRadiusScale": @"1.0",
-            @"r.MaxAnisotropy": @"8",
+            @"r.CapsuleShadows": @"0",
+            @"r.MaxAnisotropy": @"16",
             @"r.TextureStreaming": @"1",
-            @"r.Streaming.PoolSize": @"3072",
+            @"r.Streaming.PoolSize": @"2048",
             @"r.Streaming.UseFixedPoolSize": @"1",
-            @"r.Streaming.FullyLoadUsedTextures": @"1",
+            @"r.Streaming.FullyLoadUsedTextures": @"0",
             @"r.Streaming.LimitPoolSizeToVRAM": @"0",
             @"r.Streaming.MaxTempMemoryAllowed": @"128",
             @"r.Streaming.MipBias": @"0",
@@ -1424,21 +1648,9 @@ static void ShimSanitizeGameUserSettingsIni(void) {
             @"r.Streaming.MaxNumTexturesToStreamPerFrame": @"0",
             @"r.Streaming.MaxEffectiveScreenSize": @"0",
             @"r.Streaming.FramesForFullUpdate": @"5",
-            @"r.Streaming.Boost": @"1.5",
-            @"r.EyeAdaptationQuality": @"1",
-            @"r.EyeAdaptation.ExposureBias": @"0.0",
+            @"r.Streaming.Boost": @"1.2",
             @"r.TonemapperFilm": @"1",
-            @"r.Tonemapper.Quality": @"4",
             @"r.Tonemapper.GrainQuantization": @"0",
-            @"r.Tonemapper.Sharpen": @"0.2",
-            @"r.BloomQuality": @"2",
-            @"r.LightShaftQuality": @"1",
-            @"r.SSR.Quality": @"0",
-            @"r.SSR.HalfResSceneColor": @"1",
-            @"r.Fog": @"1",
-            @"r.VolumetricFog": @"1",
-            @"r.VolumetricFog.GridPixelSize": @"16",
-            @"r.VolumetricFog.GridSizeZ": @"64",
             @"r.VolumetricLightmap.Enable": @"1",
             @"r.SkyLight.RealTimeReflectionCapture": @"0"
         },
@@ -1472,6 +1684,66 @@ static void ShimSanitizeGameUserSettingsIni(void) {
         if (!sectionData[sec]) {
             [sectionOrder addObject:sec];
             sectionData[sec] = [NSMutableArray new];
+        }
+    }
+
+    // Remove stale cooked-shader-key overrides AND previously locked user-editable graphics CVars
+    // so Stray's native Graphics menu (ScalingSolution, ShadowQuality, ScreenPercentage, Sharpness, etc.) works!
+    NSSet<NSString *> *forbiddenKeys = [NSSet setWithObjects:
+        @"r.basepassoutputsvelocity=",
+        @"r.vertexdeformationoutputsvelocity=",
+        @"r.mfx.enabled=",
+        @"mfx.enabled=",
+        @"mfx.mode=",
+        @"mfx.denoisereflections=",
+        @"r.ssr.quality=",
+        @"r.ssgi.quality=",
+        @"r.ambientocclusionlevels=",
+        @"r.eyeadaptationquality=",
+        @"r.lightshaftquality=",
+        @"r.detailmode=",
+        @"r.materialqualitylevel=",
+        @"r.translucencylightingvolumedim=",
+        @"r.foliageminimumscreensize=",
+        @"r.screenpercentage=",
+        @"r.shadowquality=",
+        @"r.shadow.maxresolution=",
+        @"r.shadow.maxcsmresolution=",
+        @"r.shadow.distancescale=",
+        @"r.shadow.radiusthreshold=",
+        @"r.shadow.csm.maxcascades=",
+        @"r.minscreenradiusforcsmdepth=",
+        @"r.viewdistancescale=",
+        @"r.skeletalmeshlodbias=",
+        @"r.tonemapper.sharpen=",
+        @"r.tonemapper.quality=",
+        @"r.motionblurquality=",
+        @"r.depthoffieldquality=",
+        @"r.postprocessaaquality=",
+        @"r.temporalaafiltersize=",
+        @"r.temporalaasamples=",
+        @"foliage.densityscale=",
+        @"foliage.minimumscreensize=",
+        @"foliage.loddistancescale=",
+        @"foliage.maxtrianglestorender=",
+        @"grass.densityscale=",
+        @"grass.culldistancescale=",
+        @"r.volumetricfog=",
+        @"r.volumetricfog.gridpixelsize=",
+        @"r.volumetricfog.gridsizez=",
+        @"r.bloomquality=",
+        @"r.ambientocclusionmaxquality=",
+        nil];
+    for (NSString *sec in sectionData) {
+        NSMutableArray<NSString *> *lines = sectionData[sec];
+        for (NSInteger i = (NSInteger)lines.count - 1; i >= 0; i--) {
+            NSString *lower = lines[i].lowercaseString;
+            for (NSString *fk in forbiddenKeys) {
+                if ([lower hasPrefix:fk]) {
+                    [lines removeObjectAtIndex:(NSUInteger)i];
+                    break;
+                }
+            }
         }
     }
 
@@ -2746,6 +3018,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 @property (nonatomic, strong) UIButton *quickSkinButton;
 @property (nonatomic, strong) UIButton *opacPill;
 @property (nonatomic, strong) UIButton *metalHudPill;
+@property (nonatomic, strong) UIButton *frameGenPill;
 @property (nonatomic, strong) UIButton *pausePanelBtn;
 @property (nonatomic, strong) UIButton *selectPanelBtn;
 - (void)updateForPhysicalControllerState;
@@ -2855,6 +3128,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
         _labelsPill     = [self makePanelButton:@"ETIQUETAS: ON"      action:@selector(toggleButtonLabels)];
         _opacPill       = [self makePanelButton:@"OPACIDAD HUD: 78%"  action:@selector(cycleOpacity)];
         _metalHudPill   = [self makePanelButton:@"METAL HUD: OFF"     action:@selector(toggleMetalHud)];
+        _frameGenPill   = [self makePanelButton:@"FRAME GEN: OFF (NATIVO)" action:@selector(toggleFrameGen)];
         _pausePanelBtn  = [self makePanelButton:@"⏸ PAUSA (ESC)"      action:@selector(triggerPauseFromPanel)];
         _selectPanelBtn = [self makePanelButton:@"⊞ SELECT (TAB)"     action:@selector(triggerSelectFromPanel)];
 
@@ -2990,7 +3264,46 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     [_labelsPill setTitle:(gShowButtonLabels ? @"ETIQUETAS: ON" : @"ETIQUETAS: OFF") forState:UIControlStateNormal];
     int pct = (int)round(gHudOpacity * 100.0);
     [_opacPill setTitle:(pct <= 5 ? @"OPACIDAD HUD: OCULTO" : [NSString stringWithFormat:@"OPACIDAD HUD: %d%%", pct]) forState:UIControlStateNormal];
+    extern BOOL ShimIsFrameGenEnabled(void);
+    BOOL fgOn = ShimIsFrameGenEnabled();
+    [_frameGenPill setTitle:(fgOn ? @"FRAME GEN: 2X (A19)" : @"FRAME GEN: OFF (NATIVO)") forState:UIControlStateNormal];
+    _frameGenPill.backgroundColor = fgOn
+        ? [UIColor colorWithRed:0.95 green:0.45 blue:0.08 alpha:0.88]
+        : [UIColor colorWithWhite:0.16 alpha:0.85];
+    _frameGenPill.layer.borderColor = fgOn
+        ? [UIColor colorWithRed:1.0 green:0.72 blue:0.32 alpha:0.95].CGColor
+        : [UIColor colorWithWhite:0.45 alpha:0.65].CGColor;
     [_metalHudPill setTitle:(gMetalHudEnabled ? @"METAL HUD: ON" : @"METAL HUD: OFF") forState:UIControlStateNormal];
+    _metalHudPill.backgroundColor = gMetalHudEnabled
+        ? [UIColor colorWithRed:0.16 green:0.62 blue:0.95 alpha:0.82]
+        : [UIColor colorWithWhite:0.16 alpha:0.85];
+}
+
+- (void)showHudToast:(NSString *)msg {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UILabel *existing = (UILabel *)[self viewWithTag:998877];
+        [existing removeFromSuperview];
+        UILabel *toast = [[UILabel alloc] init];
+        toast.tag = 998877;
+        toast.text = [NSString stringWithFormat:@"  %@  ", msg];
+        toast.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+        toast.textColor = UIColor.whiteColor;
+        toast.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.88];
+        toast.layer.cornerRadius = 10.0;
+        toast.layer.masksToBounds = YES;
+        toast.layer.borderWidth = 1.0;
+        toast.layer.borderColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:0.85].CGColor;
+        [toast sizeToFit];
+        CGFloat tw = MIN(self.bounds.size.width - 40.0, toast.bounds.size.width + 18.0);
+        CGFloat th = 28.0;
+        toast.frame = CGRectMake((self.bounds.size.width - tw) * 0.5, MAX(14.0, self.safeAreaInsets.top + 8.0), tw, th);
+        toast.textAlignment = NSTextAlignmentCenter;
+        toast.userInteractionEnabled = NO;
+        [self addSubview:toast];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 0.0; } completion:^(BOOL f) { [toast removeFromSuperview]; }];
+        });
+    });
 }
 
 - (void)cycleHudSkin {
@@ -3053,9 +3366,23 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
 - (void)toggleMetalHud {
     gMetalHudEnabled = !gMetalHudEnabled;
     [NSUserDefaults.standardUserDefaults setBool:gMetalHudEnabled forKey:@"SHIMMetalHudEnabled"];
+    [NSUserDefaults.standardUserDefaults synchronize];
     ShimApplyMetalHudSetting();
     [self updateUtilityPillTitles];
+    [self showHudToast:(gMetalHudEnabled ? @"METAL HUD: ON" : @"METAL HUD: OFF (si sigue, apágalo en Ajustes iOS)")];
     NSLog(@"SHIM TOUCH HUD: Metal Performance HUD -> %@", gMetalHudEnabled ? @"ON" : @"OFF");
+}
+
+- (void)toggleFrameGen {
+    extern BOOL ShimIsFrameGenEnabled(void);
+    extern void ShimSetFrameGenEnabled(BOOL on);
+    BOOL next = !ShimIsFrameGenEnabled();
+    [NSUserDefaults.standardUserDefaults setBool:next forKey:@"SHIMFrameGenEnabled"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    ShimSetFrameGenEnabled(next);
+    [self updateUtilityPillTitles];
+    [self showHudToast:(next ? @"FRAME GEN: 2X (MetalFX A19 — solo <50 FPS)" : @"FRAME GEN: OFF (NATIVO 100%)")];
+    NSLog(@"SHIM TOUCH HUD: Frame Gen (A19) -> %@", next ? @"2X" : @"OFF");
 }
 
 - (void)triggerPauseFromPanel {
@@ -3142,7 +3469,7 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     CGFloat gearSize = 32.0;
     _settingsGearButton.frame = CGRectMake(W - padR - gearSize - 4.0, padT, gearSize, gearSize);
 
-    CGFloat panelW = 224.0, panelH = 256.0;
+    CGFloat panelW = 224.0, panelH = 286.0;
     CGFloat panelX = CGRectGetMaxX(_settingsGearButton.frame) - panelW;
     CGFloat panelY = CGRectGetMaxY(_settingsGearButton.frame) + 6.0;
     _settingsPanel.frame = CGRectMake(panelX, panelY, panelW, panelH);
@@ -3155,9 +3482,10 @@ typedef NS_ENUM(NSInteger, ShimActionID) {
     _labelsPill.frame     = CGRectMake(10.0, 130.0, rowW, rowH);
     _opacPill.frame       = CGRectMake(10.0, 160.0, rowW, rowH);
     _metalHudPill.frame   = CGRectMake(10.0, 190.0, rowW, rowH);
+    _frameGenPill.frame   = CGRectMake(10.0, 220.0, rowW, rowH);
     CGFloat halfW = (rowW - 6.0) * 0.5;
-    _pausePanelBtn.frame  = CGRectMake(10.0, 220.0, halfW, rowH);
-    _selectPanelBtn.frame = CGRectMake(10.0 + halfW + 6.0, 220.0, halfW, rowH);
+    _pausePanelBtn.frame  = CGRectMake(10.0, 250.0, halfW, rowH);
+    _selectPanelBtn.frame = CGRectMake(10.0 + halfW + 6.0, 250.0, halfW, rowH);
 
     // 8. Automatic Non-Overlap & Safe-Bounds Verification Log (once per distinct screen size)
     static CGSize sLastVerifiedSize = {0, 0};

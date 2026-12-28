@@ -1,48 +1,47 @@
-# Playable Build Status
+# Playable Build Status (`test43`–`test93`)
 
-**Last verified:** 2026-12-26
-**Test range:** 43–70
-**Status:** Practically playable on physical iPhone hardware.
+**Last verified:** 2026-12-28 (`test93`)  
+**Status:** Practically ready to play on iPhone 17 Pro Max (`iPhone18,2`, 12 GB RAM, A19 Pro / `AGXMetalG18P`, iOS 27.4).
 
-The macOS ARM64 build of *Stray* now runs through gameplay on iPhone 17 Pro Max. This is the original cooked game executable running under iOS compatibility shims; it is not a native iOS build. The work below is based on the local port log and physical-device runs. No game binaries, assets, device identifiers, or signing credentials are included here.
+The original macOS ARM64 build of *Stray* (UE4 4.27.2, `Stray-Mac-Shipping`) runs full 3D gameplay on iPhone 17 Pro Max using our compatibility shims, targeted ARM64 binary patches, and UE4 INI tuning. No game binaries, assets, PAK files, signing credentials, or personal device identifiers are included in this repository.
 
-## Playable features
+## Summary of verified results (`test93`)
 
-- The UE4 Metal SM5 renderer loads and displays complete 3D levels with the cat, fur, foliage, water, lighting, and shadows.
-- Touch controls provide movement, camera look, jump, interact, meow, inventory, and other game actions. A physical controller is also supported.
-- The HUD has four themes, adjustable look sensitivity and opacity, a fullscreen layout, and an option to hide button labels. These choices persist across launches.
-- Audio compatibility shims for CoreAudio and AudioToolbox are part of the current build. Save and configuration data use the app container.
-- The final tested temporal-AA configuration avoids the small black blocks seen in earlier runs, and the title screen lighting is restored.
+- **Resolution & Upscaling:** **2K fullscreen (`1912×880`, 19.5:9)** using native **Apple A19 Pro `Metal4FX` (`_MFXTemporalScalingEffectV4` / `BRNetV3`)** temporal upscaling from `1282×590` (`67%` Quality), with `r.TemporalAAFilterSize=0.75`, `r.Tonemapper.Sharpen=0.48–0.50`, `GFur=8`, `r.ViewDistanceScale=1.75`, and `16×` anisotropic filtering.
+- **Hardware Frame Generation (`2X`):** **`MTLFXFrameInterpolator` (iOS 27+)** toggleable live from `⚙` (**`FRAME GEN: OFF (NATIVO)` ↔ `FRAME GEN: 2X (A19)`**) with orange active state and toast notification.
+- **Performance:** **`56–64 FPS` presented (`native=44–61 + fg=1–13`)** in `test93` (`test89` sewer scene: `60–64 FPS`, `GPU: 13.52 ms`, `3.78 GB` free RAM).
+- **Stability:** **0 `LowLevelFatalError`, 0 `PageFault`, 0 `SHIM FAULT`, 0 `TRIPWIRE`**, `3.5–3.8 GB` free RAM under `increased-memory-limit`.
+- **Visuals & Audio:** Zero black `NaN` blocks, zero floating `(B)` icons, zero sewer black box, CoreAudio/AudioToolbox sound, saves, and 4-theme touch HUD with controller auto-hide.
+- **Settings Persistence:** Native Stray graphics options (`ScalingSolution`, `ScreenPercentage`, `sg.*`, `Sharpness`, `SteamDeck*Quality`) persist cleanly in `Library/Preferences/Stray/MacNoEditor/GameUserSettings.ini`.
 
-## What changed in tests 43–70
+## Key breakthroughs (`test71`–`test93`)
 
-### Runtime and audio
+1. **`Metal4FX` (`BRNetV3`) unleashed:** Reverse-engineered Stray's `FMFXTemporalUpscaler::AddPasses`, fixed `autoExposureEnabled=YES` and `requiresSynchronousInitialization=YES` in `ShimMFXNewTemporalScaler`, and verified `zeroBlocksHealed=0`.
+2. **A19 TBDR performance tuning:** Added `r.MinScreenRadiusForDepthPrepass=0.40`, `r.StaticMeshLODDistanceScale=2.30`, trimmed microscopic foliage (`foliage.MinimumScreenSize=0.050`, `DensityScale=0.38`, `LODDistanceScale=0.25`, `MaxTrianglesToRender=520000`, `grass.densityScale=0.32`), CSM shadow `512`, and `r.Streaming.PoolSize=2048` (`FullyLoadUsedTextures=0`).
+3. **`MTLFXFrameInterpolator` stability fixes (`test86`–`test93`):**
+   - Fixed recursive lock aborts (`gTlsInMetalFXEncode` + `gTlsInFgCommit` guards).
+   - Upgraded to triple-buffered rings (`CleanColor`, `RealHold`, `DepthSnap`, `MotionSnap`, `Depth252`, `UiComp`, `Output`), full-aligned `1284×592` depth/motion snapshots, and `framebufferOnly` guards.
+   - Enabled iOS 27+ `requiresPrevColorTexture = NO` and fixed the first-frame crash via `gFgNeedHistoryReset = YES` on enable, interpolator creation, and `dt > 65ms` loading spikes.
+   - Added CB error tripwire (`SHIM A19 FG TRIPWIRE`) dispatching `NSUserDefaults` writes to `main_queue`.
+4. **Bink video shader self-test:** Verified all 3 embedded macOS `metalfe-902.1.49` `MTLB` blobs and `BinkTexPipeline` (`BGRA8Unorm`) compile `OK err=(null)` on A19 Pro / iOS 27.4.
+5. **Clean production `Info.plist` & `Engine.ini`:** `SHIMAutoStartGame=false`, `SHIMCaptureFrames=false`, `SHIMControllerReplay=false`, `MetalHudEnabled=false`; removed stale/locked `Engine.ini` CVars (`mfx.*`, `r.SSR.Quality`, `r.AmbientOcclusionLevels`, `r.EyeAdaptationQuality`, `r.LightShaftQuality`, `r.DetailMode`, `r.TranslucencyLightingVolumeDim`, `r.FoliageMinimumScreenSize`).
 
-- Fixed a `libSystem` reentrancy deadlock and made the shim forward CommonCrypto SHA-256 calls through the iOS system library.
-- Added CoreAudio and AudioToolbox bridges backed by iOS audio services.
-- Added a higher-memory entitlement to the local development build to avoid memory-pressure termination during large-level streaming. The entitlement itself is not published.
-- Added Metal frame capture hooks for local device diagnostics.
+## Known limitations
 
-### Rendering and performance
+- Apple's `MTLFXFrameInterpolator` SDK (`iOS 27.3 / 27.4`) only supports **2X** midpoint interpolation (no native `3X` API).
+- UE4.27 macOS `MetalRHI` `RHIRayTrace*` methods are 4-byte `ret` stubs; hardware ray tracing is unavailable.
+- iOS's global **Settings → Developer → Show Graphics HUD** toggle overrides per-app `developerHUDProperties = nil` when ON.
 
-- Corrected the Metal device capability reports that caused UE4 to treat buffer SRVs as ordinary 2D textures. Correct texture-buffer allocation restored skeletal animation, foliage, water, and other world details.
-- Disabled MetalFX temporal and spatial scaling for this configuration, which had reduced performance to 6–12 FPS and introduced smearing.
-- Matched the CoreGraphics display dimensions to the Metal viewport and moved the default to a 1434×660 full-screen drawable.
-- Restored GFur and limited fur shell count to eight. Tuned UE4 scalability settings for the device.
-- Changed the temporal-AA history format after tests isolated black 8×8 and 16×16 blocks to the previous temporal history path. Test 70 retained temporal AA with the title-screen lighting restored.
+## Plug-and-play setup for your own copy
 
-### Controls and presentation
-
-- Added four selectable HUD themes and persisted HUD preferences.
-- Added adjustable camera-look sensitivity, HUD opacity, and an option to hide button labels.
-- Reworked touch control placement for the fullscreen viewport; the final layout check reported no overlaps or out-of-bounds controls.
-
-## Performance and remaining issues
-
-Performance depends heavily on the scene and visual effects. The dense courtyard measured roughly 16–27 FPS in recent runs; lighter views reached about 50–60 FPS. Earlier tunnel runs reached roughly 38–56 FPS. These are short device-test measurements, not a sustained performance guarantee.
-
-Some rough edges remain: occasional floating `(B)` interaction prompts, scene-specific frame-rate drops, and remaining visual or material differences from the macOS version. The project is practically playable, but it is still an experimental compatibility port with device-specific configuration.
-
-## Source changes in this update
-
-The published shim sources now include the latest AppKit touch HUD and viewport logic, Metal capability hooks, IOKit changes, filesystem and CommonCrypto handling, CoreGraphics viewport synchronization, and CoreAudio/AudioToolbox support. `scripts/compile_shims.sh` builds all seven shim libraries. Building or deploying a complete game app still requires a legally obtained Stray macOS copy and local Apple signing setup.
+1. Obtain your own legal macOS ARM64 copy of *Stray* and convert it using `macos-on-ios-public` / `scripts/convert_app.py`.
+2. Double-click **`StrayIOSPatcher.app`** (from the GitHub Release zip) **or** run:
+   ```bash
+   ./scripts/install_stray_ios.sh \
+     --app "/path/to/converted/Stray.app" \
+     --patch-binary \
+     --sign "Apple Development: Your Name (TEAMID)" \
+     --entitlements "/path/to/entitlements.plist" \
+     --deploy --device "<YOUR-IPHONE-UDID>"
+   ```
+3. See `configs/entitlements.template.plist` for the `increased-memory-limit` entitlement template.

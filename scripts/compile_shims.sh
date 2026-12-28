@@ -38,6 +38,7 @@ xcrun -sdk "${SDK}" clang \
     -framework QuartzCore \
     -framework CoreGraphics \
     -framework Metal \
+    -weak_framework MetalFX \
     -framework GameController \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
