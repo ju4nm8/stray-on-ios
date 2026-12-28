@@ -45,7 +45,7 @@ Necesitas un Mac con Xcode (SDK de iOS), un certificado Apple Development y un i
 
 ## Known Bugs
 
-- **Fallo en una cinemática específica (sin probar):** En una cinemática concreta (como la caída a las alcantarillas `Bink_InsideTheWall_Falling_ZONE.bk2`) puede salir un cuadro negro o saltarse. El arreglo/nota queda pendiente y **no está probado ni confirmado en dispositivo todavía**.
+- **Cinemática de la caída del tubo a la alcantarilla (sin probar):** Al final de la zona exterior, cuando el gato cruza el tubo, la pantalla se distorsiona y cae a la alcantarilla (`Bink_InsideTheWall_Falling_ZONE.bk2`) antes de la siguiente cinemática que devuelve el control. En ese punto puede salir un cuadro negro o verse distorsionada/saltarse. La nota de arreglo queda aquí, **pero todavía no está probada ni confirmada en dispositivo**.
 - **Frame Gen 2X en iOS 27.4 beta:** En `test93` corrió bien, aunque MetalFX Frame Interpolator todavía puede dar algún fallo de GPU en transiciones de carga en betas de iOS. Si se cierra al cargar, déjalo en `OFF` desde `⚙`.
 - **Sin Frame Gen 3X ni Ray Tracing:** La API `MTLFXFrameInterpolator` de Apple solo soporta `2X`, y el ejecutable de macOS (UE4.27) trae stubs vacíos en `RHIRayTrace*`.
 - **El HUD de Metal no se oculta:** Si al poner `METAL HUD: OFF` en `⚙` sigue saliendo, apágalo en **Ajustes → Desarrollador → Mostrar HUD de gráficos** en iOS.

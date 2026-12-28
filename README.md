@@ -45,7 +45,7 @@ You'll need a Mac with Xcode (iphoneos SDK), an Apple Development certificate, a
 
 ## Known Bugs
 
-- **Specific cutscene glitch (untested fix):** One specific in-game cutscene (such as the `Bink_InsideTheWall_Falling_ZONE.bk2` sewer drop) can show a black box or skip unexpectedly. A fix note has been logged here, **but it has not been tested or confirmed on device yet**.
+- **Pipe fall cutscene into the sewers (untested fix):** At the end of the outside-world section, when the cat walks across the pipe, the screen distorts and falls into the sewers (`Bink_InsideTheWall_Falling_ZONE.bk2`) before the next cutscene returns control. That transition can show a black box or glitch/skip. The fix note is logged here, **but it has not been tested or confirmed on device yet**.
 - **Frame Gen 2X on iOS 27.4 beta:** Works in `test93`, though MetalFX Frame Interpolator can still throw occasional GPU faults on scene transitions in some beta builds. If you hit a crash while loading, switch it back to `OFF` in `⚙`.
 - **No 3X Frame Gen or Ray Tracing:** Apple's `MTLFXFrameInterpolator` API only supports `2X`, and UE4.27's macOS build ships with empty `RHIRayTrace*` stubs.
 - **Metal HUD stuck on screen:** If `METAL HUD: OFF` in `⚙` doesn't hide Apple's overlay, turn off **Settings → Developer → Show Graphics HUD** in iOS.
